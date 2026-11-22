@@ -7,11 +7,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod avb;
-mod image;
-mod ramdisk;
+mod described;
 
-use image::BootImage;
-use ramdisk::{Compression, Ramdisk};
+use skyward_bootimg::{BootImage, Ramdisk};
+use skyward_bootimg::Compression;
 
 /// Builds Skyward recovery images from a device's own stock images.
 #[derive(Parser)]
@@ -35,7 +34,7 @@ enum Cmd {
         /// Hold the ramdisk in this compression rather than the one the image
         /// was read with, for a kernel that reads fewer formats than the image
         /// it came from was written for.
-        #[arg(long, value_enum)]
+        #[arg(long, value_parser = parse_compression)]
         ramdisk_compression: Option<Compression>,
     },
     /// Join a kernel and another image's ramdisk into one boot image.
@@ -50,7 +49,7 @@ enum Cmd {
         out: PathBuf,
         /// Hold the ramdisk in this compression rather than the one the image
         /// was read with.
-        #[arg(long, value_enum)]
+        #[arg(long, value_parser = parse_compression)]
         ramdisk_compression: Option<Compression>,
     },
     /// Build a Skyward recovery image on top of the device's stock recovery:
@@ -70,6 +69,11 @@ enum Cmd {
         /// Skyward built for the device (aarch64-linux-android).
         #[arg(long)]
         binary: PathBuf,
+        /// The first program of a system installed beside the installed
+        /// one, skyward-system-init built for the device and linked
+        /// statically.
+        #[arg(long)]
+        system_init: PathBuf,
         /// The device configuration, devices/<codename>.toml.
         #[arg(long)]
         config: PathBuf,
@@ -86,7 +90,7 @@ enum Cmd {
         /// image carries, which is what a kernel configured for fewer formats
         /// than the image it came from was written for needs: a MediaTek kernel
         /// of this age reads gzip and no LZ4, and reads no LZ4 at all.
-        #[arg(long, value_enum)]
+        #[arg(long, value_parser = parse_compression)]
         ramdisk_compression: Option<Compression>,
         #[arg(long)]
         out: PathBuf,
@@ -104,6 +108,25 @@ enum Cmd {
         /// Where to write the stock recovery image.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Take what a device's own partitions say of the programs they carry
+    /// out of its stock build's full update package on its server: the
+    /// init scripts, the service descriptions, the accounts and the build
+    /// properties of each partition that carries such programs, written
+    /// under `out` as the partition and then the path in it. Only the
+    /// parts of the package that hold these files are downloaded, each
+    /// checked against the package's own sum of it.
+    Described {
+        /// The device configuration, devices/<codename>.toml.
+        #[arg(long)]
+        config: PathBuf,
+        /// A partition to take them out of; vendor, odm and system_ext
+        /// when none is named.
+        #[arg(long = "partition")]
+        partitions: Vec<String>,
+        /// The folder to write the files under, which is not there yet.
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -132,7 +155,7 @@ fn main() -> Result<()> {
             }
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, kernel, binary, config, font, mono, mono_license, ramdisk_compression, out } => {
+        Cmd::Recovery { stock, kernel, binary, system_init, config, font, mono, mono_license, ramdisk_compression, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             // A kernel named in its own right takes the stock image's place:
@@ -169,6 +192,7 @@ fn main() -> Result<()> {
             for command in paths::COMMANDS {
                 rd.link(command, recovery)?;
             }
+            rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
             rd.add(paths::CONFIG, 0o644, read(&config)?)?;
             rd.add(paths::FONT, 0o644, read(&font)?)?;
             rd.add(paths::MONO, 0o644, read(&mono)?)?;
@@ -203,6 +227,11 @@ fn main() -> Result<()> {
                 Some(out) => take_stock_recovery(&stock, &out),
                 None => Ok(()),
             }
+        }
+        Cmd::Described { config, partitions, out } => {
+            let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
+            let partitions = if partitions.is_empty() { skyward_programs::phone::PARTITIONS.map(str::to_string).to_vec() } else { partitions };
+            described::take(&stock.package, &partitions, &out)
         }
     }
 }
@@ -243,7 +272,7 @@ fn take_stock_recovery(stock: &skyward_config::Stock, out: &Path) -> Result<()> 
     };
     let taken = payload.extract(&options, &report).with_context(|| format!("take {RECOVERY} out of {}", stock.package))?;
     let image = taken.iter().find(|i| i.partition == RECOVERY).with_context(|| format!("{} holds no {RECOVERY} partition", stock.package))?;
-    let sum: String = image.sha256.as_deref().context("the package's own sum of the image was not checked")?.iter().map(|b| format!("{b:02x}")).collect();
+    let sum = hex::encode(image.sha256.as_deref().context("the package's own sum of the image was not checked")?);
     ensure!(sum == stock.recovery, "the {RECOVERY} partition in {} has the SHA-256 {sum}, where the configuration names {}", stock.package, stock.recovery);
     std::fs::rename(&image.path, out).with_context(|| format!("move {} to {}", image.path.display(), out.display()))?;
     println!("wrote {} ({} bytes), its SHA-256 the one the configuration names", out.display(), image.size);
@@ -346,6 +375,15 @@ fn list(image: &Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_compression(value: &str) -> Result<Compression, String> {
+    match value {
+        "gzip" => Ok(Compression::Gzip),
+        "lz4" => Ok(Compression::Lz4),
+        "none" => Ok(Compression::None),
+        _ => Err("expected gzip, lz4 or none".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,3 +460,4 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
         assert_eq!(kept, b"a=1\nb=2");
     }
 }
+

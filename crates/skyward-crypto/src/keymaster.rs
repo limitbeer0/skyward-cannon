@@ -34,7 +34,7 @@ impl<'a> Keymaster<'a> {
     fn begin(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8]) -> Result<u64> {
         let values = [(BLOCK_MODE, GCM), (PADDING, NO_PADDING), (MAC_LENGTH, 128), (APPLICATION_ID, 0), (NONCE, 0)];
         let mut parameters = [0u8; 5 * PARAMETER_BYTES];
-        for (entry, (tag, value)) in parameters.chunks_exact_mut(PARAMETER_BYTES).zip(values) {
+        for (entry, (tag, value)) in parameters.as_chunks_mut::<PARAMETER_BYTES>().0.iter_mut().zip(values) {
             entry[..4].copy_from_slice(&tag.to_le_bytes());
             entry[8..12].copy_from_slice(&value.to_le_bytes());
         }

@@ -1,27 +1,27 @@
+use crate::waveform::{made, share, ticks, RATE, TICKS_RATE};
 use anyhow::{anyhow, ensure, Context, Result};
 use evdev::raw_stream::RawDevice;
 use skyward_config::Strength;
-use std::f32::consts::TAU;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // linux/input-event-codes.h
 const EV_FF: u16 = 0x15;
 const FF_PERIODIC: u16 = 0x51;
 const FF_CUSTOM: u16 = 0x5d;
 
-/// The rate a made click's samples are played at, the lowest the driver
-/// takes: some fifty samples to each swing of the motor.
-const RATE: u32 = 8000;
-
-/// A made click: swings of the motor at its resonant frequency that drive
-/// it, then swings turned over that stop it, so that it does not ring on.
-const DRIVE_SWINGS: f32 = 2.0;
-const BRAKE_SWINGS: f32 = 1.5;
+/// The ticks play at this share of the drive the driver gives samples at in
+/// full, whatever the slider says: the 17 Ultra's own system plays them at
+/// 3527 mV of the 8500 mV its device tree gives.
+const TICKS_STRENGTH: f32 = 0.415;
+/// How long the ticks stay loaded once their samples have run out, as the
+/// phone's own system leaves them: the motor comes to rest on its own
+/// before taking them away brakes it.
+const TICKS_REST: Duration = Duration::from_millis(40);
 
 /// The vibration motor, played through the kernel's force-feedback
 /// events. The driver fills its queue with a made click's samples as the
@@ -32,6 +32,7 @@ const BRAKE_SWINGS: f32 = 1.5;
 pub struct Haptics {
     dev: File,
     click: Click,
+    ticks: Click,
     strength: Strength,
     /// The click playing, by its slot and its count, until it is taken
     /// away; a click taken away early by the next is not taken away again.
@@ -44,8 +45,9 @@ enum Click {
     /// A waveform the driver keeps, by its number. The driver says how long
     /// it plays as it loads it.
     Kept(i16),
-    /// Samples made at the motor's resonant frequency, played at [`RATE`].
-    Made(Vec<i8>),
+    /// Samples made at the motor's resonant frequency, which the driver
+    /// plays as they are, at `rate` a second.
+    Samples { data: Vec<i8>, rate: u32 },
 }
 
 impl Haptics {
@@ -54,38 +56,54 @@ impl Haptics {
     /// only as it is played.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
         let (path, dev) = motor()?;
-        let click = match (cfg.click, &cfg.resonance) {
-            (Some(id), _) => {
-                eprintln!("haptics {}: clicks with waveform {id}", path.display());
+        let hz = resonance(&cfg.resonance)?;
+        let click = match cfg.click {
+            Some(id) => {
+                eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
                 Click::Kept(id)
             }
-            (None, Some(file)) => {
-                let hz = resonance(file)?;
-                eprintln!("haptics {}: clicks made for a motor swinging at {hz} Hz", path.display());
-                Click::Made(made(hz))
+            None => {
+                eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
+                Click::Samples { data: made(hz), rate: RATE }
             }
-            (None, None) => unreachable!("the configuration names a click of one kind"),
         };
-        Ok(Haptics { dev, click, strength: cfg.strength, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+        let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
+        Ok(Haptics { dev, click, ticks, strength: cfg.strength, playing: Arc::new(Mutex::new(None)), clicks: 0 })
     }
 
     /// One short click at the strength the slider's `position` gives, after
     /// taking away one still playing. Gives how long it plays.
     pub fn click(&mut self, position: f32) -> Result<Duration> {
+        self.start(false, share(&self.strength, position))
+    }
+
+    /// The ticks of the screen going off, as strong as the phone's own
+    /// system plays them whatever the slider says. Gives how long they play.
+    pub fn ticks(&mut self) -> Result<Duration> {
+        self.start(true, TICKS_STRENGTH)
+    }
+
+    /// Play the ticks, or else the click, at `share` of its full strength,
+    /// after taking away what still plays.
+    fn start(&mut self, ticks: bool, share: f32) -> Result<Duration> {
         let mut playing = self.playing.lock().expect("no thread panics while it holds the click playing");
         if let Some((slot, _)) = playing.take() {
             erase(&self.dev, slot).context("take away the click still playing")?;
         }
-        let loaded = upload(&self.dev, &self.click, share(&self.strength, position)).context("load the click")?;
+        let effect = if ticks { &self.ticks } else { &self.click };
+        let loaded = upload(&self.dev, effect, share).context("load the click")?;
         play(&mut self.dev, loaded.slot).context("play the click")?;
         self.clicks += 1;
         let this = (loaded.slot, self.clicks);
         *playing = Some(this);
         drop(playing);
         let dev = self.dev.try_clone().context("share the motor")?;
-        let (playing, length) = (self.playing.clone(), loaded.length);
+        let length = loaded.length + if ticks { TICKS_REST } else { Duration::ZERO };
+        // Timed from now: a thread may wait a while before it first runs.
+        let until = Instant::now() + length;
+        let playing = self.playing.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(length);
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
             let mut playing = playing.lock().expect("no thread panics while it holds the click playing");
             if *playing == Some(this) {
                 *playing = None;
@@ -98,15 +116,20 @@ impl Haptics {
     }
 }
 
-/// Play the configured click once at the slider's `position`, saying how
-/// strongly and for how long, for trying out a motor.
-pub fn probe(cfg: &skyward_config::Haptics, position: f32) -> Result<()> {
+/// Play the configured click once at the slider's `position`, or else the
+/// ticks of the screen going off, saying how strongly and for how long, for
+/// trying out a motor.
+pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Result<()> {
     let mut haptics = Haptics::open(cfg)?;
-    let length = haptics.click(position)?;
-    // Once it has played out, the click goes with the device as the
+    let (what, strength, length) = if ticks {
+        ("ticks", TICKS_STRENGTH, haptics.ticks()?)
+    } else {
+        ("click", share(&cfg.strength, position), haptics.click(position)?)
+    };
+    // Once it has played out, what played goes with the device as the
     // command ends.
     std::thread::sleep(length);
-    println!("played the click at {:.3} of its full strength, {} ms long", share(&cfg.strength, position), length.as_millis());
+    println!("played the {what} at {strength:.3} of the full strength, {} ms long", length.as_millis());
     Ok(())
 }
 
@@ -126,11 +149,6 @@ fn takes_periodic(dev: &RawDevice) -> bool {
     dev.supported_ff().is_some_and(|ff| ff.contains(evdev::FFEffectCode::FF_PERIODIC))
 }
 
-/// The share of the click's full strength at the slider's `position`.
-fn share(strength: &Strength, position: f32) -> f32 {
-    strength.lightest * (strength.strongest / strength.lightest).powf(position.clamp(0.0, 1.0))
-}
-
 /// The motor's resonant frequency in hertz, from the file the driver says
 /// it in, in tenths of a hertz.
 fn resonance(file: &str) -> Result<f32> {
@@ -138,19 +156,6 @@ fn resonance(file: &str) -> Result<f32> {
     let tenths: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
     ensure!(tenths > 0, "{file} says the motor swings at 0 Hz");
     Ok(tenths as f32 / 10.0)
-}
-
-/// A click's samples at [`RATE`] for a motor that swings at `hz`: whole
-/// swings that drive it, then swings turned over that stop it.
-fn made(hz: f32) -> Vec<i8> {
-    let at = |swings: f32| (swings * RATE as f32 / hz).round() as usize;
-    let (drive, all) = (at(DRIVE_SWINGS), at(DRIVE_SWINGS + BRAKE_SWINGS));
-    (0..all)
-        .map(|i| {
-            let wave = (TAU * hz * i as f32 / RATE as f32).sin() * f32::from(i8::MAX);
-            (if i < drive { wave } else { -wave }).round() as i8
-        })
-        .collect()
 }
 
 /// A click as the driver loaded it: the slot the kernel keeps it in, and
@@ -187,9 +192,10 @@ fn upload(dev: &File, click: &Click, share: f32) -> Result<Loaded> {
             kept[0] = *id;
             (std::mem::size_of_val(&kept), kept.as_mut_ptr())
         }
-        Click::Made(made) => {
-            samples.length = u32::try_from(made.len())?;
-            samples.data = made.as_ptr();
+        Click::Samples { data, rate } => {
+            samples.length = u32::try_from(data.len())?;
+            samples.rate = *rate;
+            samples.data = data.as_ptr();
             (std::mem::size_of::<Samples>(), (&mut samples as *mut Samples).cast::<i16>())
         }
     };
@@ -228,7 +234,7 @@ fn upload(dev: &File, click: &Click, share: f32) -> Result<Loaded> {
             length
         }
         // The queue is full before the samples start playing.
-        Click::Made(made) => Duration::from_secs_f64(made.len() as f64 / f64::from(RATE)),
+        Click::Samples { data, rate } => Duration::from_secs_f64(data.len() as f64 / f64::from(*rate)),
     };
     Ok(Loaded { slot: effect.id, length })
 }
@@ -248,30 +254,4 @@ fn erase(dev: &File, id: i16) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_made_click_drives_whole_swings_then_turns_over() {
-        let samples = made(172.4);
-        let drive = (DRIVE_SWINGS * RATE as f32 / 172.4).round() as usize;
-        assert_eq!(samples.len(), (3.5 * RATE as f32 / 172.4).round() as usize);
-        assert_eq!(samples[0], 0);
-        assert_eq!(*samples.iter().max().unwrap(), i8::MAX);
-        let quarter = (RATE as f32 / 172.4 / 4.0).round() as usize;
-        assert!(samples[quarter] > 120, "it rises first");
-        assert!(samples[drive + quarter] < -120, "it falls first once turned over");
-    }
-
-    #[test]
-    fn the_slider_spans_the_strengths_each_step_the_same_factor() {
-        let s = Strength { lightest: 0.25, strongest: 1.0 };
-        assert_eq!((share(&s, 0.0), share(&s, 1.0)), (0.25, 1.0));
-        assert!((share(&s, 0.5) - 0.5).abs() < 1e-6);
-        assert!((share(&s, 0.25) / share(&s, 0.0) - share(&s, 1.0) / share(&s, 0.75)).abs() < 1e-6, "each step the same factor");
-        assert_eq!((share(&s, -1.0), share(&s, 2.0)), (0.25, 1.0), "no further than its ends");
-    }
 }
