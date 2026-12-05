@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use skyward_config::{ramdisk, DeviceConfig};
 #[cfg(target_os = "android")]
@@ -213,6 +213,18 @@ enum Cmd {
         /// it erases it: every other program holding it ends first.
         #[arg(long, conflicts_with = "credential")]
         close: bool,
+    },
+    /// Install a package from a file, as the install page does when someone
+    /// at the screen agrees to it: a zip's script runs, an update package is
+    /// installed, and a partition image goes to the partition its file is
+    /// named for, the likeliest first. Every step the page would show is
+    /// printed. Without a screen, the agreement the page asks for is taken
+    /// as given, so a command line that runs this is the one agreeing.
+    #[cfg(target_os = "android")]
+    Install {
+        /// The package to install: a zip with an install script, an update
+        /// package, or a partition image.
+        file: PathBuf,
     },
     /// Drive the panel and touchscreen with the recovery UI.
     #[cfg(target_os = "android")]
@@ -464,6 +476,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(target_os = "android")]
+        Cmd::Install { file } => install(&file),
         #[cfg(target_os = "android")]
         Cmd::Ui { config, font, mono, unlock, dump } => {
             let cfg = DeviceConfig::load(&config)?;
@@ -816,6 +830,71 @@ fn make_commands() {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::os::unix::fs::symlink(&program, &at);
+    }
+}
+
+/// Install the package at `path` from a command line, as the install page
+/// does when someone at the screen agrees to it: a zip's script runs, an
+/// update package is installed, and an image goes to the partition its file
+/// is named for. Every step the page would show is printed. No screen is
+/// asked, so whoever typed the command is the one agreeing.
+#[cfg(target_os = "android")]
+fn install(path: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
+    use skyward_install::{Event, Installer, Options, Outcome, Place};
+    let slot = booted_slot()?;
+    // A package that writes the installed system needs its partitions off
+    // their mount points first, as the page takes them off before it writes.
+    let detach: skyward_install::Detach = Box::new(move || {
+        let mounted = skyward_vab::mounted_partitions(slot)?;
+        let busy = services::pin(&[], &mounted)?;
+        skyward_vab::release_partitions(slot, &busy)
+    });
+    let installer = Installer::open(path.to_path_buf(), detach, Options::default())?;
+    let until = Instant::now() + Duration::from_secs(30 * 60);
+    loop {
+        for event in installer.events() {
+            match &event {
+                Event::Checking { size } => println!("checking {size} bytes"),
+                Event::Image { partitions, .. } => {
+                    let target = partitions.first().context("the phone has no partition this image goes to")?;
+                    let slots = match target.place {
+                        Place::Slotted | Place::Logical => vec![slot],
+                        Place::Single => Vec::new(),
+                    };
+                    println!("writing {} ({:?})", target.name, target.place);
+                    installer.flash(target.name.clone(), slots);
+                }
+                Event::Script => {
+                    println!("running the zip's install script");
+                    installer.install();
+                }
+                Event::Ready { version, wipe } => {
+                    println!("installing {} (wiping data: {wipe})", version.as_deref().unwrap_or("an unnamed update"));
+                    installer.install();
+                }
+                Event::System { name, sizes, .. } => {
+                    let size = *sizes.last().with_context(|| format!("no room for {name}"))?;
+                    println!("installing {name} with {size} bytes of room");
+                    installer.install_system(size);
+                }
+                Event::Print(line) => println!("{line}"),
+                Event::Progress(stage) => println!("{stage:?}"),
+                Event::Running => println!("the script runs"),
+                Event::Finished(outcome) => {
+                    println!("{outcome:?}");
+                    return match outcome {
+                        Outcome::Failed(failure) => Err(anyhow!("the install failed: {failure:?}")),
+                        _ => Ok(()),
+                    };
+                }
+                _ => {}
+            }
+        }
+        if Instant::now() >= until {
+            bail!("the install did not finish in half an hour");
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
