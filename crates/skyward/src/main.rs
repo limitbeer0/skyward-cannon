@@ -777,6 +777,25 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
     Ok(())
 }
 
+/// Make the links an install script finds its commands by, where the
+/// ramdisk was packed by a packer of an older Skyward that knew fewer of
+/// them: each is a link to this program, which answers to the name it was
+/// started as. A link already there is left as it is.
+#[cfg(target_os = "android")]
+fn make_commands() {
+    let Ok(program) = std::env::current_exe() else { return };
+    for command in ramdisk::COMMANDS {
+        let at = Path::new("/").join(command);
+        if at.exists() {
+            continue;
+        }
+        if let Some(parent) = at.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::os::unix::fs::symlink(&program, &at);
+    }
+}
+
 /// The recovery service. Its own folder is made and its log kept there from
 /// the start, and adb comes up first so a failure later on can be
 /// inspected, file transfer joining it
@@ -788,6 +807,12 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
 fn recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let run = || -> Result<()> {
+        // The commands an install script runs by name are links the packer
+        // makes beside the recovery. A ramdisk packed by a packer of an
+        // older Skyward lacks the links added since, so they are made here
+        // first, before anything can run a script; the ramdisk's own
+        // /system/bin is writable, and the program answers to each name.
+        make_commands();
         // Open to the programs the recovery runs as other users, the
         // supplicant among them, whatever the umask.
         std::fs::create_dir_all(skyward_sys::RUN).with_context(|| format!("make {}", skyward_sys::RUN))?;
