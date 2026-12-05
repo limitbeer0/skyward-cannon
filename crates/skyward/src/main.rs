@@ -214,6 +214,17 @@ enum Cmd {
         #[arg(long, conflicts_with = "credential")]
         close: bool,
     },
+    /// Check a filesystem and fix what is wrong, as the repair page does,
+    /// and say how it was left: the programs that check each kind are the
+    /// recovery's own, or the installed system's where the recovery carries
+    /// none.
+    #[cfg(target_os = "android")]
+    Fsck {
+        /// The block device holding the filesystem.
+        device: PathBuf,
+        /// The filesystem on it: f2fs, ext4, ext3 or ext2.
+        filesystem: String,
+    },
     /// Install a package from a file, as the install page does when someone
     /// at the screen agrees to it: a zip's script runs, an update package is
     /// installed, and a partition image goes to the partition its file is
@@ -474,6 +485,13 @@ fn main() -> Result<()> {
             if closed.is_empty() {
                 println!("every user's own files can be read");
             }
+            Ok(())
+        }
+        #[cfg(target_os = "android")]
+        Cmd::Fsck { device, filesystem } => {
+            let (fixed, ran) = skyward_block::fsck::repair(&device, &filesystem)?;
+            print!("{}", ran.said);
+            println!("{} is {:?} (the program ended {:?})", device.display(), fixed, ran.status);
             Ok(())
         }
         #[cfg(target_os = "android")]
