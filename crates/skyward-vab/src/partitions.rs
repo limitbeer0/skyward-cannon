@@ -134,6 +134,9 @@ pub fn mount_partitions(slot: Slot) -> Result<Mounts> {
         }
         let mounted = match through.map(|s| Ok::<_, anyhow::Error>((s, s.live(p)?))).transpose()? {
             Some((s, Some(status))) => mount_snapshot(s, &md, &devices, p, &status, slot)?,
+            // A partition an install left mapped, as one whose files were in
+            // use is when it comes off, is mounted from the device as it is.
+            _ if dm::status(&p.name)?.is_some() => mount_mapped(p, Path::new("/dev/block").join(dm_node(&p.name)?), slot)?,
             _ => map_and_mount(p, &devices, slot)?,
         };
         mounts.partitions.push(mounted);
