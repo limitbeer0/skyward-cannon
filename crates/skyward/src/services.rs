@@ -485,8 +485,12 @@ fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, Own
 
 /// Lock in memory every file the running programs have mapped or open on
 /// the `mounted` partitions, so they keep working once those partitions
-/// are written over, and give the mount points the files are on. The
-/// locked mappings stay for the rest of the recovery's life.
+/// are written over, and give the mount points the files are on. A file
+/// counts wherever its partition shows it, as the system shows its own at
+/// /system_root too, and so does a bundle the recovery opened from one of
+/// them: a loop device holds that file for as long as the recovery runs,
+/// and while the kernel has it open the partition does not come off the
+/// tree. The locked mappings stay for the rest of the recovery's life.
 pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     let mut files = BTreeSet::new();
     // A program run once has ended, and one between restarts has nothing in
@@ -505,9 +509,19 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
             }
         }
     }
+    files.extend(bundles_held());
+    // Each partition by every mount point its device shows at.
+    let shown: Vec<(PathBuf, usize)> =
+        mounted.iter().enumerate().flat_map(|(i, m)| shown_at(m).into_iter().map(move |point| (point, i))).collect();
     let mut busy: Vec<PathBuf> = Vec::new();
     for file in files {
-        let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else { continue };
+        let Some(m) = shown
+            .iter()
+            .find(|(point, _)| file.starts_with(point))
+            .map(|(_, i)| &mounted[*i])
+        else {
+            continue;
+        };
         if !fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.is_file() {
             continue;
         }
@@ -518,6 +532,29 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(busy)
+}
+
+/// Where the partition `m` shows: at its own mount point, and wherever else
+/// its device is bound, as the system is at /system_root. Where the device
+/// cannot be asked, its own mount point is all that is known of it.
+fn shown_at(m: &Mounted) -> Vec<PathBuf> {
+    skyward_block::devnum(&m.device)
+        .and_then(|number| skyward_block::mount::points_of(number))
+        .unwrap_or_else(|_| vec![m.mount_point.clone()])
+}
+
+/// The files the kernel's loop devices hold: the bundles the recovery opened
+/// from the phone's partitions, which stay open for as long as the recovery
+/// runs. One that no device holds says nothing.
+fn bundles_held() -> Vec<PathBuf> {
+    let Ok(blocks) = fs::read_dir("/sys/block") else { return Vec::new() };
+    blocks
+        .flatten()
+        .filter(|block| block.file_name().to_string_lossy().starts_with("loop"))
+        .filter_map(|block| fs::read_to_string(block.path().join("loop/backing_file")).ok())
+        .map(|path| PathBuf::from(path.trim()))
+        .filter(|path: &PathBuf| !path.as_os_str().is_empty())
+        .collect()
 }
 
 /// Map `path` whole and lock the mapping: its pages then stay in memory

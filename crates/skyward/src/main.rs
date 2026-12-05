@@ -861,11 +861,14 @@ fn install(path: &Path) -> Result<()> {
     use std::time::{Duration, Instant};
     use skyward_install::{Event, Installer, Options, Outcome, Place};
     let slot = booted_slot()?;
+    // The phone's own programs the recovery keeps running, which the page
+    // keeps in memory as it takes the partitions off.
+    let services = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?.services;
     // A package that writes the installed system needs its partitions off
     // their mount points first, as the page takes them off before it writes.
     let detach: skyward_install::Detach = Box::new(move || {
         let mounted = skyward_vab::mounted_partitions(slot)?;
-        let busy = services::pin(&[], &mounted)?;
+        let busy = services::pin(&services, &mounted)?;
         skyward_vab::release_partitions(slot, &busy)
     });
     let installer = Installer::open(path.to_path_buf(), detach, Options::default())?;
