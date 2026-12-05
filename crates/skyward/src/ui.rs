@@ -40,6 +40,7 @@ use skyward_ui::app::{
     RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
     INSTALL_UNFINISHED, USB_DRIVE,
 };
+use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
@@ -91,7 +92,18 @@ struct Backlight {
 
 impl Backlight {
     fn open() -> Result<Self> {
-        let dir = crate::backlight::node(Path::new("/sys"))?;
+        let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
+            .context("read /sys/class/backlight")?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()?;
+        dirs.sort();
+        // Qualcomm panels expose panel0-backlight; take it when present.
+        let dir = dirs
+            .iter()
+            .find(|d| d.file_name().is_some_and(|n| n == "panel0-backlight"))
+            .or(dirs.first())
+            .ok_or_else(|| anyhow!("no backlight device"))?
+            .clone();
         let read = |name: &str| -> Result<u32> {
             fs::read_to_string(dir.join(name))
                 .with_context(|| format!("read {}/{name}", dir.display()))?
@@ -99,7 +111,7 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = crate::backlight::top(Path::new("/sys"), Path::new("/proc"), read("max_brightness")?)?;
+        let top = normal_max(read("max_brightness")?)?;
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -117,6 +129,55 @@ impl Backlight {
     }
 }
 
+/// How a panel's node in the device tree may give its normal maximum: the
+/// property holding it, and the one holding the whole range on the same
+/// scale. The 13 Ultra's panel gives both on a finer scale of its own that
+/// spans the same light as the backlight's range; the 17 Ultra's gives them
+/// on the backlight's own scale. The panels of the Xiaomi 13 and 15, of the
+/// 14 and the K80 series and one of the K90's give it only as the level
+/// their factory tests drive the panel to, on the backlight's own scale:
+/// the 13 Ultra's panels give that level as well, and it comes to the same
+/// half of their range as the normal maximum they give.
+const NORMAL_MAX: [(&str, &str); 3] = [
+    ("mi,normal-max-brightness-clone", "mi,max-brightness-clone"),
+    ("mi,max-brightness-normal", "qcom,mdss-dsi-bl-max-level"),
+    ("mi,mdss-dsi-fac-bl-max-level", "qcom,mdss-dsi-bl-max-level"),
+];
+
+/// The raw backlight level, out of `max`, at the panel's normal maximum.
+/// Above it the panel runs in high brightness mode, which the stock system
+/// keeps for strong sunlight and its slider does not reach. The panel the
+/// display driver booted with gives that maximum in the device tree.
+fn normal_max(max: u32) -> Result<u32> {
+    let param = "/sys/module/msm_drm/parameters/dsi_display0";
+    let boot = fs::read_to_string(param).with_context(|| format!("read {param}"))?;
+    // The panel's node, then its configuration after a colon, as in
+    // "qcom,mdss_dsi_m1_42_02_0a_dsc_cmd:"; the driver takes no name
+    // without the colon either.
+    let (name, _) = boot.trim().split_once(':').with_context(|| format!("{param} names no panel: {boot:?}"))?;
+    let soc = Path::new("/proc/device-tree/soc");
+    let node = fs::read_dir(soc)
+        .with_context(|| format!("read {}", soc.display()))?
+        .map(|e| e.map(|e| e.path().join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|p| p.is_dir())
+        .ok_or_else(|| anyhow!("panel {name} is not in the device tree"))?;
+    let cell = |prop: &str| -> Result<u32> {
+        let path = node.join(prop);
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let cell: [u8; 4] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is not one cell", path.display()))?;
+        Ok(u32::from_be_bytes(cell))
+    };
+    let (normal, full) = NORMAL_MAX
+        .iter()
+        .find(|(normal, _)| node.join(normal).exists())
+        .with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}"))?;
+    let (normal, full) = (cell(normal)?, cell(full)?);
+    ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
+    Ok((f64::from(max) * f64::from(normal) / f64::from(full)).round() as u32)
+}
+
 /// Leave recovery for the chosen target.
 fn power(target: Target) -> Result<()> {
     skyward_sys::power(match target {
@@ -130,17 +191,17 @@ fn power(target: Target) -> Result<()> {
 }
 
 /// File transfer: the service offering internal storage to a computer over
-/// USB, whether it offers the storage now, and the zone, by its place in
-/// the settings, it tells the times of files in.
+/// USB, whether it offers the storage now, and the zone it tells the times
+/// of files in.
 struct Transfer {
     service: skyward_mtp::Service,
     offered: bool,
-    zone: usize,
+    zone: TimeZone,
 }
 
 impl Transfer {
     /// Serve file transfer; the port offers it from when it next rests.
-    fn start(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, zone: usize) -> Result<Transfer> {
+    fn start(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo, zone: &TimeZone) -> Result<Transfer> {
         let device = skyward_mtp::Device {
             manufacturer: cfg.device.brand.clone(),
             model: info.model.clone(),
@@ -149,9 +210,9 @@ impl Transfer {
             name: info.model.clone(),
             battery: Box::new(|| skyward_info::battery_now().ok().flatten().map(|b| b.level)),
         };
-        let service = skyward_mtp::Service::start(device, skyward_ui::fmt::rules(zone).clone())?;
+        let service = skyward_mtp::Service::start(device, zone.clone())?;
         skyward_sys::usb::set_mtp(true);
-        Ok(Transfer { service, offered: false, zone })
+        Ok(Transfer { service, offered: false, zone: zone.clone() })
     }
 
     /// Offer internal storage, named for the computer in `lang`, or take it
@@ -300,7 +361,7 @@ fn in_place(place: Place, path: &str) -> PathBuf {
 /// what update_engine wrote while it last installed an update and what the
 /// last install script wrote, and the kernel's. Each file is owned as a
 /// copy into the folder would be. Gives the folder.
-fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result<PathBuf> {
+fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &TimeZone) -> Result<PathBuf> {
     let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
     let ownership = ownership(there)?;
     let folder = into.join(skyward_ui::fmt::stamp(unix_now()?, zone));
@@ -331,7 +392,7 @@ fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result
 /// taken: into the gallery's screenshots where internal storage is open, as
 /// `storage` says, and otherwise into the recovery's own memory until it
 /// opens. Each is made as the system makes what it saves there.
-fn save_screenshot(frame: &Canvas, storage: bool, zone: usize) -> Result<Shot> {
+fn save_screenshot(frame: &Canvas, storage: bool, zone: &TimeZone) -> Result<Shot> {
     let (folder, shot) = match storage {
         true => (Path::new(skyward_crypto::data::SDCARD).join(SCREENSHOTS), Shot::Album),
         false => (PathBuf::from(HELD_SCREENSHOTS), Shot::Held),
@@ -456,7 +517,7 @@ fn backup_end(end: backup::End) -> BackupEnd {
             backup::Refusal::Update(state) => BackupRefusal::Update(state),
             backup::Refusal::OtherPhone(device) => BackupRefusal::OtherPhone(device),
             backup::Refusal::Resized(name) => BackupRefusal::Resized(name),
-            backup::Refusal::DataReset => BackupRefusal::DataReset,
+            backup::Refusal::OlderAndroid { was, now } => BackupRefusal::OlderAndroid { was, now },
         }),
         backup::End::Failed(why) => BackupEnd::Failed(why),
     }
@@ -781,9 +842,29 @@ fn answer(request: Request, fastboot: bool) -> Vec<Effect> {
     }
 }
 
-/// The time of day for the status bar, in the zone the settings chose.
-fn clock(zone: usize) -> Result<String> {
-    Ok(skyward_ui::fmt::clock(unix_now()?, zone))
+/// Tell the pages which time zone the installed system is set to, where
+/// one is named: `kept`, the one init keeps in the data partition, and
+/// else the one the system is built to start in. A name the recovery
+/// carries no rules for goes to the kernel log, and the clock stays in the
+/// zone it keeps.
+fn follow_system_zone(app: &mut App, kept: Option<&str>, info: &skyward_info::DeviceInfo) -> Result<()> {
+    let Some(name) = kept.or(info.time_zone.as_deref()) else { return Ok(()) };
+    match app.set_system_zone(name) {
+        Ok(()) => skyward_sys::kmsg(&format!("the installed system keeps the time zone {name}")),
+        Err(e) => skyward_sys::kmsg(&format!("the installed system's time zone is not followed: {e:#}")),
+    }
+}
+
+/// The time zone init keeps in the data partition, once that is mounted.
+/// One that cannot be read goes to the kernel log, and counts as none.
+fn kept_time_zone() -> Result<Option<String>> {
+    match skyward_info::kept_time_zone(Path::new(skyward_crypto::data::MOUNT)) {
+        Ok(zone) => Ok(zone),
+        Err(e) => {
+            skyward_sys::kmsg(&format!("the time zone the installed system keeps was not read: {e:#}"))?;
+            Ok(None)
+        }
+    }
 }
 
 /// Tell the kernel log how the data partition was mounted, where opening
@@ -876,7 +957,7 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
 /// are started again from there whenever they end.
 fn read_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
     use skyward_ui::app::MountRow;
-    let slot = crate::booted_slot()?;
+    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     let shown = skyward_vab::mounted_partitions(slot)?;
     let holders = skyward_block::mount::holders()?;
     let props = skyward_info::installed_props(slot)?;
@@ -939,7 +1020,7 @@ fn set_slot(slot: skyward_vab::Slot) -> Result<skyward_vab::BootSlots, String> {
 /// and the booted slot's partitions come off.
 fn detach(services: Vec<Service>) -> Detach {
     Box::new(move || {
-        let slot = crate::booted_slot()?;
+        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         let mounted = skyward_vab::mounted_partitions(slot)?;
         let busy = services::pin(&services, &mounted)?;
         skyward_vab::release_partitions(slot, &busy)
@@ -1195,13 +1276,7 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let haptics = match cfg.haptics.as_ref().map(Haptics::open).transpose() {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("no clicks from the motor: {e:#}");
-                None
-            }
-        };
+        let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
         let backlight = Backlight::open()?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
@@ -1237,9 +1312,17 @@ impl<'a> Pages<'a> {
             if app.state.language_chosen { "the language chosen" } else { "with none chosen" },
             locale.unwrap_or("none")
         ))?;
+        // The clock follows the time zone the installed system was last
+        // seen set to, or else the one it is built to start in, until the
+        // data partition opens and tells which it is set to now. A phone
+        // with no system names none, and keeps the zone chosen.
+        if app.state.system_zone.is_none() {
+            follow_system_zone(&mut app, None, &info)?;
+        }
+        app.set_now(unix_now()?);
         // The home page tells of a restart into the slot the system does not
         // run from now: an update or a switch left for the next boot.
-        if cfg.device.ab && info.slot.is_some() {
+        if info.slot.is_some() {
             app.set_boot_slots(read_slots());
         }
         app.set_asked(asked(&request));
@@ -1253,7 +1336,7 @@ impl<'a> Pages<'a> {
         let port_at = Instant::now();
         let mut transfer: Option<Transfer> = None;
         if app.state.file_transfer {
-            match Transfer::start(cfg, &info, app.state.time_zone) {
+            match Transfer::start(cfg, &info, app.state.zone()) {
                 Ok(t) => transfer = Some(t),
                 Err(e) => {
                     skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
@@ -1425,7 +1508,7 @@ impl<'a> Pages<'a> {
                 self.part_worker = Some(partwork::Worker::start(partwork::Task::Disable { package_size: *package_size })?);
             }
             Work::UnshareBlocks => {
-                let slot = crate::booted_slot()?;
+                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
                 self.app.part_work_started(PartKind::Unshare, true);
                 self.part_worker = Some(partwork::Worker::start(partwork::Task::Unshare { slot })?);
             }
@@ -1569,7 +1652,9 @@ impl<'a> Pages<'a> {
                 other => unreachable!("time passing asks for nothing but the motor, not {other:?}"),
             }
         }
-        let time = clock(self.app.state.time_zone)?;
+        let unix = unix_now()?;
+        self.app.set_now(unix);
+        let time = skyward_ui::fmt::clock(unix, self.app.state.zone());
         if time != self.shown_clock {
             self.shown_clock = time;
             self.app.redraw();
@@ -1914,6 +1999,7 @@ impl Pages<'_> {
                     }
                     self.closed = opening.closed;
                     show_closed(&mut self.app, &self.closed)?;
+                    follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
                 }
                 wipe::Event::Ended(outcome) => {
                     let said = outcome.as_ref().map_or_else(wipe::said, |_| "done".to_string());
@@ -2280,6 +2366,7 @@ impl Pages<'_> {
                 }
                 self.closed = opening.closed;
                 show_closed(&mut self.app, &self.closed)?;
+                follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
             }
             decrypt::Ended::Opened(Err(why)) => {
                 skyward_sys::kmsg(&format!("the data partition stays closed: {why}"))?;
@@ -2353,9 +2440,9 @@ impl Pages<'_> {
             Some(t) => {
                 let offer = self.app.state.data.storage_open() && self.eraser.is_none() && self.installer.is_none();
                 t.offer(offer, self.app.state.lang).and_then(|()| {
-                    if t.zone != self.app.state.time_zone {
-                        t.service.set_zone(skyward_ui::fmt::rules(self.app.state.time_zone).clone())?;
-                        t.zone = self.app.state.time_zone;
+                    if &t.zone != self.app.state.zone() {
+                        t.zone = self.app.state.zone().clone();
+                        t.service.set_zone(t.zone.clone())?;
                     }
                     Ok(())
                 })
@@ -2448,7 +2535,7 @@ impl Pages<'_> {
             // saved; one that cannot be is the page's to report.
             Effect::Screenshot { storage } => {
                 let t0 = Instant::now();
-                let saved = save_screenshot(&self.screen, storage, self.app.state.time_zone).map_err(|e| format!("{e:#}"));
+                let saved = save_screenshot(&self.screen, storage, self.app.state.zone()).map_err(|e| format!("{e:#}"));
                 eprintln!("screenshot {saved:?} in {} ms", t0.elapsed().as_millis());
                 self.app.screenshot_saved(saved, now);
             }
@@ -2468,9 +2555,9 @@ impl Pages<'_> {
                     self.installer = Some(Installer::open(PathBuf::from(path), detach(self.programs.to_vec()), install_options(&self.app))?);
                 }
             }
-            Effect::Flash { partition, pick } => {
-                let slot = crate::booted_slot()?;
-                self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(slot));
+            Effect::Flash { partition, place, pick } => {
+                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+                self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(place, slot));
             }
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
@@ -2582,7 +2669,7 @@ impl Pages<'_> {
                     true => Path::new(skyward_crypto::data::SDCARD).join(STORAGE_LOGS),
                     false => PathBuf::from(TMP_LOGS),
                 };
-                match export_logs(recovery, kernel, &into, self.app.state.time_zone) {
+                match export_logs(recovery, kernel, &into, self.app.state.zone()) {
                     Ok(folder) => self.app.report(&skyward_ui::fmt::exported(self.app.state.lang, &folder.display().to_string()), now),
                     Err(e) => self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now),
                 }
@@ -2617,14 +2704,14 @@ impl Pages<'_> {
             // A partition that will not mount, or is in use, is the
             // page's to report; the recovery carries on.
             Effect::Mount(base) => {
-                let slot = crate::booted_slot()?;
+                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
                 if let Err(e) = skyward_vab::mount_one(slot, &base) {
                     self.app.mount_failed(MountFailure { mounting: true, base, detail: format!("{e:#}") });
                 }
                 self.app.set_mounts(self.mounts());
             }
             Effect::Unmount(base) => {
-                let slot = crate::booted_slot()?;
+                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
                 if let Err(e) = skyward_vab::unmount_one(slot, &base) {
                     self.app.mount_failed(MountFailure { mounting: false, base, detail: format!("{e:#}") });
                 }
@@ -2781,7 +2868,7 @@ impl Pages<'_> {
     /// the page's to report, with what to do first.
     fn relabel(&mut self, now: u64) -> Result<()> {
         ensure!(self.relabeler.is_none(), "relabeling is under way already");
-        let slot = crate::booted_slot()?;
+        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         match relabel::rule_files(slot) {
             Ok(rules) => {
                 self.relabeler = Some(filework::Worker::start(filework::Task::Relabel { rules })?);
@@ -2827,7 +2914,7 @@ impl Pages<'_> {
 
     /// Back the parts chosen up into `place`. An install still stopping may
     /// yet write; a backup waits for it.
-    fn back_up(&mut self, parts: [bool; 4], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
+    fn back_up(&mut self, parts: [bool; 5], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -2845,7 +2932,7 @@ impl Pages<'_> {
         let made = unix_now()?;
         let task = backup::BackupTask {
             parts,
-            stamp: skyward_ui::fmt::stamp(made, self.app.state.time_zone),
+            stamp: skyward_ui::fmt::stamp(made, self.app.state.zone()),
             into,
             ownership,
             compress,
@@ -2854,8 +2941,9 @@ impl Pages<'_> {
             made,
             device: self.cfg.device.codename.clone(),
             system: self.info.os_version.clone(),
+            android: self.info.android.clone(),
             efs: self.cfg.backup.efs.clone(),
-            skipped: backup::data_skipped(&self.cfg.backup.data_skipped),
+            skipped: self.cfg.backup.data_skipped.clone(),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
         self.app.backup_started(false, place, verify);
@@ -2864,7 +2952,7 @@ impl Pages<'_> {
 
     /// Restore the parts chosen of the backup `name` in `place`. An install
     /// still stopping may yet write; a restore waits for it.
-    fn restore(&mut self, place: Place, name: &str, parts: [bool; 4], now: u64) -> Result<()> {
+    fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -2874,7 +2962,8 @@ impl Pages<'_> {
             folder: backups_in(place).join(name),
             parts,
             device: self.cfg.device.codename.clone(),
-            skipped: backup::data_skipped(&self.cfg.backup.data_skipped),
+            android: self.info.android.clone(),
+            skipped: self.cfg.backup.data_skipped.clone(),
             detach: detach(self.programs.to_vec()),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);
@@ -2920,7 +3009,7 @@ impl Pages<'_> {
     /// boot.
     fn enter_recovery(&mut self) -> Result<()> {
         skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
-        let slot = crate::booted_slot()?;
+        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         crate::prepare(self.cfg, slot)?;
         self.read_at = Instant::now();
         read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
@@ -2937,7 +3026,7 @@ impl Pages<'_> {
     fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
         let rests = !self.fastboot && !self.sideloading;
         match (on, self.transfer.take()) {
-            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.time_zone) {
+            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
                 Ok(t) => {
                     self.transfer = Some(t);
                     if rests
