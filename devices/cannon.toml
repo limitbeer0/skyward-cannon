@@ -212,15 +212,19 @@ logs = [
     "/data/tombstones",
 ]
 
-# No [haptics]. The phone does have a motor — an AW8622 behind
-# /sys/class/leds/vibrator, whose max_brightness is 255 and which answers to
-# activate and duration — but the click Skyward plays here goes through the
-# kernel's force-feedback events, and this phone gives none: getevent -p
-# shows no device with them, only mtk-pmic-keys, and no entry of
-# /proc/bus/input/devices has the bit for force feedback. Naming a waveform
-# the driver keeps, or the file a driver says the motor's resonant frequency
-# in, would both ask for a device that is not there; the phone's motor wants
-# a back end of the LEDs class, which no recovery here runs yet.
+# The motor runs through the kernel's LED class, not through the kernel's
+# force-feedback events: getevent -p shows no device with those, and no
+# entry of /proc/bus/input/devices has the bit for them. The driver is
+# MediaTek's own (drivers/misc/mediatek/vibrator/vibrator_drv.c; measured on
+# the phone 2026-12-05): `duration` says for how many milliseconds `activate`
+# then runs the motor, and its own timer stops it. It runs the motor at one
+# strength of its own, brightness having no callback behind it, so the
+# strength slider says nothing here, and neither would a waveform's number
+# nor the file a driver says the motor's resonant frequency in. A duration
+# asked of it from 10 ms up to its own vib_timer, which its log says is 25 ms
+# on this phone, is played as that timer's: every click is 25 ms.
+[haptics]
+leds = "/sys/class/leds/vibrator"
 
 # No [[service]] was written here until the chain was measured on the phone
 # itself (2026-11-01): the system's own directory program reaches its

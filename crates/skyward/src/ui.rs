@@ -1,7 +1,7 @@
 use crate::backup;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
-use crate::haptics::Haptics;
+use crate::haptics::Motor;
 use crate::relabel;
 use crate::input::{monotonic_ms, Event, Inputs};
 use crate::merge;
@@ -1096,7 +1096,7 @@ struct Pages<'a> {
     touch_known: bool,
     /// adbd and fastbootd ask over it to go over to fastboot and back.
     control: Option<Control>,
-    haptics: Option<Haptics>,
+    haptics: Option<Motor>,
     backlight: Backlight,
     keeper: Keeper,
     shown_clock: String,
@@ -1225,7 +1225,7 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
+        let haptics = cfg.haptics.as_ref().map(Motor::open).transpose()?;
         let backlight = Backlight::open()?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,

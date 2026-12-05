@@ -122,17 +122,107 @@ impl Haptics {
 /// ticks of the screen going off, saying how strongly and for how long, for
 /// trying out a motor.
 pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Result<()> {
-    let mut haptics = Haptics::open(cfg)?;
-    let (what, strength, length) = if ticks {
-        ("ticks", TICKS_STRENGTH, haptics.ticks()?)
-    } else {
-        ("click", share(&cfg.strength, position), haptics.click(position)?)
+    let mut motor = Motor::open(cfg)?;
+    let (what, strength, length) = match (ticks, cfg.leds.is_some()) {
+        (true, _) => ("ticks", TICKS_STRENGTH, motor.ticks()?),
+        // A motor behind the LED class has one strength of its own.
+        (false, true) => ("click", 1.0, motor.click(position)?),
+        (false, false) => ("click", share(&cfg.strength, position), motor.click(position)?),
     };
     // Once it has played out, what played goes with the device as the
     // command ends.
     std::thread::sleep(length);
     println!("played the {what} at {strength:.3} of the full strength, {} ms long", length.as_millis());
     Ok(())
+}
+
+/// How long a click of a motor behind the LED class runs it.
+const LEDS_CLICK: Duration = Duration::from_millis(25);
+/// The second of the ticks of the screen going off starts this long after
+/// the first, as the two the motor's own system plays do.
+const LEDS_TICKS_APART: Duration = Duration::from_millis(55);
+
+/// The vibration motor, of the kind the configuration describes: played
+/// through the kernel's force-feedback events, or run by a driver of the
+/// LED class, which takes none.
+pub enum Motor {
+    Events(Haptics),
+    Leds(Leds),
+}
+
+impl Motor {
+    pub fn open(cfg: &skyward_config::Haptics) -> Result<Motor> {
+        Ok(match &cfg.leds {
+            Some(folder) => Motor::Leds(Leds::open(folder)?),
+            None => Motor::Events(Haptics::open(cfg)?),
+        })
+    }
+
+    /// One short click at the strength the slider's `position` gives, after
+    /// taking away one still playing. Gives how long it plays.
+    pub fn click(&mut self, position: f32) -> Result<Duration> {
+        match self {
+            Motor::Events(events) => events.click(position),
+            Motor::Leds(leds) => leds.click(),
+        }
+    }
+
+    /// The ticks of the screen going off, as strong as the phone's own
+    /// system plays them whatever the slider says. Gives how long they play.
+    pub fn ticks(&mut self) -> Result<Duration> {
+        match self {
+            Motor::Events(events) => events.ticks(),
+            Motor::Leds(leds) => leds.ticks(),
+        }
+    }
+}
+
+/// A motor a driver runs itself behind the kernel's LED class: it runs for
+/// as many milliseconds as `duration` last said once `activate` is written,
+/// until the driver's own timer stops it. Such a driver takes no
+/// force-feedback events, and the motor has one strength, which nothing
+/// here changes: the slider says nothing to it.
+pub struct Leds {
+    activate: PathBuf,
+    duration: PathBuf,
+}
+
+impl Leds {
+    /// The motor the driver under `folder` runs through `activate` and
+    /// `duration`.
+    fn open(folder: &str) -> Result<Leds> {
+        let folder = PathBuf::from(folder);
+        let (activate, duration) = (folder.join("activate"), folder.join("duration"));
+        ensure!(activate.exists() && duration.exists(), "{} runs no motor through activate and duration", folder.display());
+        eprintln!("haptics {}: clicks written to the driver, {} ms each", folder.display(), LEDS_CLICK.as_millis());
+        Ok(Leds { activate, duration })
+    }
+
+    /// Run the motor for `length`.
+    fn run(&self, length: Duration) -> Result<()> {
+        fs::write(&self.duration, length.as_millis().to_string()).with_context(|| format!("write {}", self.duration.display()))?;
+        fs::write(&self.activate, "1").with_context(|| format!("write {}", self.activate.display()))
+    }
+
+    /// One click. One still running starts over, as the driver begins its
+    /// timer again.
+    fn click(&mut self) -> Result<Duration> {
+        self.run(LEDS_CLICK)?;
+        Ok(LEDS_CLICK)
+    }
+
+    /// Two clicks, the second a moment after the first has stopped.
+    fn ticks(&mut self) -> Result<Duration> {
+        self.run(LEDS_CLICK)?;
+        let again = Leds { activate: self.activate.clone(), duration: self.duration.clone() };
+        std::thread::spawn(move || {
+            std::thread::sleep(LEDS_TICKS_APART);
+            if let Err(e) = again.run(LEDS_CLICK) {
+                eprintln!("the motor's second tick: {e:#}");
+            }
+        });
+        Ok(LEDS_TICKS_APART + LEDS_CLICK)
+    }
 }
 
 /// The first input device under /dev/input that takes periodic

@@ -219,10 +219,12 @@ const DATA: &str = "/data";
 /// it: what the first folder of a path inside the data partition is.
 const DATA_NAME: &str = "data";
 
-/// The vibration motor, played through the kernel's force-feedback events:
-/// its click, a waveform its driver keeps or one made from samples at the
+/// The vibration motor: played through the kernel's force-feedback events,
+/// its click a waveform its driver keeps or one made from samples at the
 /// motor's resonant frequency, which the driver plays as they are given,
-/// and the ticks of the screen going off by the power key, made too.
+/// and the ticks of the screen going off by the power key made too; or, on
+/// a phone whose driver takes none of those events, run by that driver as
+/// `leds` names it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Haptics {
     /// The driver's number for a click waveform it keeps, on phones whose
@@ -231,7 +233,9 @@ pub struct Haptics {
     pub click: Option<i16>,
     /// The file the driver says the motor's resonant frequency in, in
     /// tenths of a hertz whatever its label.
+    #[serde(default)]
     pub resonance: String,
+    #[serde(default)]
     pub strength: Strength,
     /// Whether the strength goes into the samples made, each made that
     /// share of itself and played at the driver's full magnitude, on
@@ -239,12 +243,19 @@ pub struct Haptics {
     /// magnitude between none and the full one it is given.
     #[serde(default)]
     pub scale_samples: bool,
+    /// A motor a driver runs itself behind the kernel's LED class, as
+    /// MediaTek's do: the folder under /sys/class/leds whose `duration` says
+    /// for how many milliseconds `activate` runs it. Such a driver takes no
+    /// force-feedback events, and the motor has one strength of its own, so
+    /// the rest of this section says nothing to it.
+    #[serde(default)]
+    pub leds: Option<String>,
 }
 
 /// How strongly the click plays, each as a share of the most its waveform
 /// drives the motor with. The strength slider goes from the lightest to the
 /// strongest, each step the same factor stronger.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
 pub struct Strength {
     pub lightest: f32,
     pub strongest: f32,
@@ -642,13 +653,17 @@ impl DeviceConfig {
             ensure!(phone_below(folder), "[backup] data_skipped: {folder} is not a path from the top of {DATA}");
         }
         if let Some(haptics) = &cfg.haptics {
-            let file = &haptics.resonance;
-            ensure!(phone_absolute(file), "[haptics] resonance: {file} is not an absolute path");
-            let Strength { lightest, strongest } = haptics.strength;
-            ensure!(
-                0.0 < lightest && lightest < strongest && strongest <= 1.0,
-                "[haptics] strength: {lightest} and {strongest} are not shares rising from above 0 to at most 1"
-            );
+            if let Some(folder) = &haptics.leds {
+                ensure!(phone_absolute(folder), "[haptics] leds: {folder} is not an absolute path");
+            } else {
+                let file = &haptics.resonance;
+                ensure!(phone_absolute(file), "[haptics] resonance: {file} is not an absolute path");
+                let Strength { lightest, strongest } = haptics.strength;
+                ensure!(
+                    0.0 < lightest && lightest < strongest && strongest <= 1.0,
+                    "[haptics] strength: {lightest} and {strongest} are not shares rising from above 0 to at most 1"
+                );
+            }
         }
         if let Some(logd) = &cfg.logd {
             for library in &logd.libraries {
@@ -821,6 +836,8 @@ mod tests {
         assert!(with(&format!("click = 0\n{strength}")).is_err(), "no motor's resonance to make the ticks at");
         assert!(with(&format!("resonance = \"sys/f\"\n{strength}")).is_err(), "a file named from nowhere");
         assert!(with(resonance).is_err(), "a click without its strengths");
+        assert!(with("leds = \"/sys/class/leds/vibrator\"").is_ok(), "a motor its driver runs by itself");
+        assert!(with("leds = \"sys/class/leds/vibrator\"").is_err(), "a folder named from nowhere");
         for (lightest, strongest) in [(0.0, 0.5), (0.5, 0.5), (0.5, 0.25), (0.25, 1.5)] {
             let s = format!("{resonance}\nstrength = {{ lightest = {lightest:?}, strongest = {strongest:?} }}");
             assert!(with(&s).is_err(), "{lightest} to {strongest} is refused");
@@ -1070,7 +1087,12 @@ mod tests {
         assert_eq!(cfg.update.expect("the Chinese system's update server is the same as the Qualcomm phones' here").server, "https://update.miui.com/updates/miotaV3.php");
         // What is deliberately left out, checked so that adding a guess to
         // the file shows up here instead of passing unnoticed.
-        assert_eq!((cfg.firmware, cfg.haptics), (None, None), "no modem partition to mount, and no force-feedback device to click with");
+        assert_eq!(cfg.firmware, None, "no modem partition to mount");
+        assert_eq!(
+            cfg.haptics.map(|h| h.leds),
+            Some(Some("/sys/class/leds/vibrator".into())),
+            "its motor runs through the LED class, which takes no force-feedback events"
+        );
         assert_eq!(
             cfg.services.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
             [
