@@ -806,7 +806,15 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     });
     let all = image::targets(image.kind, file_name.map(image::named), dir, &logical, slot)?;
     let state = skyward_vab::snapshot_state()?;
-    let partitions: Vec<Target> = all.iter().filter(|t| state == SnapshotState::None || t.place == Place::Slotted).cloned().collect();
+    // An A-only phone has no slot to update, so no snapshot of one can be
+    // outstanding: what /metadata says of an update there is nothing that
+    // holds the write back, and a state it cannot be read into does not
+    // stop the partitions the phone does have from being written.
+    let waiting = match slot {
+        Slot::Only => SnapshotState::None,
+        _ => state,
+    };
+    let partitions: Vec<Target> = all.iter().filter(|t| waiting == SnapshotState::None || t.place == Place::Slotted).cloned().collect();
     if partitions.is_empty() {
         let refusal = match image.kind {
             _ if !all.is_empty() => Refusal::Pending(state),
@@ -947,8 +955,13 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     installed_boot_set()?;
     detach_once(ctx)?;
     // While an update is in flight, the slot's partitions in super are its
-    // and stay unmapped.
-    let mapped = match skyward_vab::snapshot_state()? {
+    // and stay unmapped. An A-only phone has no slot to update, so its
+    // partitions are always its own to write, whatever /metadata says.
+    let state = match slot {
+        Slot::Only => SnapshotState::None,
+        _ => skyward_vab::snapshot_state()?,
+    };
+    let mapped = match state {
         SnapshotState::None => skyward_vab::map_slot(slot)?,
         state => {
             let _ = kmsg(&format!("install: the slot's partitions stay unmapped while an update is in flight ({state:?})"));
