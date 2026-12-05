@@ -52,8 +52,16 @@ pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found>
 fn read(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Phone> {
     let properties = skyward_info::installed_props(slot)?;
     let mounted = skyward_vab::mounted_partitions(slot)?;
+    // The phone's build need not carry every partition a build may keep
+    // files on: a system_ext or odm it has no copy of says nothing of its
+    // keys, and is passed over rather than ending the bringing-up. One it
+    // does carry and that is not mounted is a fault, and says so.
+    let carried = skyward_vab::slot_names(slot).unwrap_or_default();
     let mut partitions = Vec::new();
     for name in PARTITIONS {
+        if !carried.iter().any(|carried| carried == name) {
+            continue;
+        }
         let named = format!("{name}{}", slot.suffix());
         let partition = mounted.iter().find(|m| m.partition == named).with_context(|| format!("{named} is not mounted"))?;
         partitions.push(Partition::mounted(name, &partition.mount_point));

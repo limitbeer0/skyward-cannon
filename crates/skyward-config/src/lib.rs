@@ -1083,7 +1083,10 @@ mod tests {
         );
         assert_eq!(cfg.services[0].ready_property.as_deref(), Some("hwservicemanager.ready"));
         assert_eq!(cfg.services[2].ready_hardware_service.as_deref(), Some("android.hardware.keymaster@4.1::IKeymasterDevice/default"));
-        assert_eq!(cfg.services[2].registers, ["android.hardware.keymaster@4.0::IKeymasterDevice/default"], "its rc says it answers for both kinds");
+        assert!(
+            cfg.services[2].registers.is_empty(),
+            "the 4.0 interface the same program answers for is HIDL's, and `registers` names services of the newer kind for the framework's directory"
+        );
         assert!(cfg.partitions.mounted.is_empty(), "no additional filesystem is mounted");
         assert_eq!(cfg.owners.len(), 3, "the TEE nodes are handed to the services' accounts");
         assert_eq!(cfg.owners[0].paths, ["/dev/ut_keymaster"]);

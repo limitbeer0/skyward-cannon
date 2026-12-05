@@ -281,13 +281,17 @@ groups = ["system"]
 # through it yet — that is the decryption task's — but the gatekeeper
 # behind the lock-screen password shares its secure world, and a phone
 # whose directory has no key service registered answers nothing.
+#
+# No `registers`: that list names services of the newer kind to describe to
+# the framework's directory, and this phone has none of them. The 4.0
+# interface the same program answers for is HIDL's, and the directory of
+# that kind takes it from the description `ready_hardware_service` names.
 [[service]]
 path = "/vendor/bin/hw/android.hardware.keymaster@4.1-service.beanpod"
 libraries = ["/vendor/lib64", "/system_root/system/lib64"]
 user = "system"
 groups = ["system", "drmrpc"]
 ready_hardware_service = "android.hardware.keymaster@4.1::IKeymasterDevice/default"
-registers = ["android.hardware.keymaster@4.0::IKeymasterDevice/default"]
 
 [[service]]
 path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service"

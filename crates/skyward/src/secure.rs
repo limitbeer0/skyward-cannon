@@ -249,7 +249,19 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     // The first it does not know described settles that it starts again.
     let mut unknown = false;
     for name in wanted {
-        if !skyward_binder::service::declared(&binder, name).with_context(|| format!("ask the service directory whether it knows {name} described"))? {
+        // A recovery that carries no directory of this kind, as it carries
+        // none on a phone whose secure world is reached over the older
+        // kind, has nothing to ask and nothing to start again: the
+        // descriptions stay where the phone's framework would read them,
+        // and the bringing-up goes on.
+        let knows = match skyward_binder::service::declared(&binder, name) {
+            Ok(knows) => knows,
+            Err(e) => {
+                skyward_sys::kmsg(&format!("the framework's service directory does not answer, so none of these descriptions is told to it: {e:#}"))?;
+                return Ok(());
+            }
+        };
+        if !knows {
             unknown = true;
             break;
         }

@@ -609,7 +609,19 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // programs and of those that use the phone's keys together.
     let key_programs = found.as_deref().map(keys::programs).unwrap_or_default();
     let programs = || services.iter().map(|p| &p.service).chain(&key_programs);
-    let hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
+    // The WLAN's supplicant is one of the two kinds of hardware service
+    // too: some makers' vendor partitions carry the older kind, named as its
+    // interface at its version, and others' the newer. A name that reads as
+    // the newer kind is described to the framework's directory below; one
+    // that does not is the older kind's, and the directory of hardware
+    // services is told of it before it starts.
+    let (wlan_newer, wlan_older): (Vec<String>, Vec<String>) = cfg
+        .wlan
+        .iter()
+        .map(|w| w.service.clone())
+        .partition(|name| skyward_programs::description::Described::named(name).is_ok());
+    let mut hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
+    hardware.extend(wlan_older.iter().cloned());
     if !hardware.is_empty() {
         secure::prepare_hardware_directory(&hardware)?;
         skyward_sys::kmsg("the directory for the phone's hardware services can run")?;
@@ -624,7 +636,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     if found.as_deref().is_ok_and(keys::serves_elements) {
         registering.push(skyward_omapi::SERVICE.to_string());
     }
-    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
+    registering.extend(wlan_newer);
     // A program may register more than the recovery waits for, as the
     // WLAN's supplicant registers its maker's own service beside
     // Android's, and ends where the directory turns one of them away. So
@@ -641,7 +653,18 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
     }
     services::start(&services, libraries.as_deref())?;
-    let steps = found.context("make out from the phone's partitions how its keys are used")?;
+    // A phone whose secure world is reached over the older kind of
+    // hardware service — or that names its key programs only in the
+    // configuration — describes none of what is made out here. The
+    // programs the configuration names are started already, and the rest
+    // of the bringing-up goes on without the rest.
+    let steps = match found {
+        Ok(steps) => steps,
+        Err(e) => {
+            skyward_sys::kmsg(&format!("the phone's keys are not made out from its partitions: {e:#}"))?;
+            Vec::new()
+        }
+    };
     for line in keys::describe(&steps) {
         skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
     }
@@ -1010,12 +1033,15 @@ fn identify(path: &Path) -> Result<()> {
 }
 
 fn slot() -> Result<()> {
-    match skyward_vab::current_slot()? {
+    let slot = skyward_vab::current_slot()?;
+    match slot {
+        Some(skyward_vab::Slot::Only) => println!("(one copy of every partition, no slot suffix)"),
         Some(s) => println!("{}", s.suffix()),
         None => println!("(not A/B)"),
     }
     #[cfg(target_os = "android")]
-    {
+    // A phone with one copy of every partition has no boot control to ask.
+    if slot != Some(skyward_vab::Slot::Only) {
         use skyward_vab::boot::BootControl;
         let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
         let opened = BootControl::open(&binder, &hardware);
