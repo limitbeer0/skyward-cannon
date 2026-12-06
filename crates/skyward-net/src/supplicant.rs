@@ -150,7 +150,10 @@ pub fn unescape(text: &str) -> Result<Vec<u8>> {
 /// for by name.
 pub fn network_commands(id: u32, ssid: &[u8], security: Security, password: &str, hidden: bool) -> Result<Vec<String>> {
     let set = |name: &str, value: String| format!("SET_NETWORK {id} {name} {value}");
-    let mut commands = vec![set("ssid", hex::encode(ssid))];
+    // A network added by ADD_NETWORK is disabled by default. Keep it
+    // enabled in the saved file too, so a new start connects to it again
+    // without anyone choosing it.
+    let mut commands = vec![set("ssid", hex::encode(ssid)), set("enabled", "1".into())];
     if hidden {
         commands.push(set("scan_ssid", "1".into()));
     }
