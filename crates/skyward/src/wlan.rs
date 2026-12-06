@@ -906,7 +906,13 @@ sae_pwe=2
                 .with_context(|| format!("write {}", settings.display()))?,
         }
     }
-    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
+    // The supplicant runs as the wifi account and writes this file itself
+    // when it saves a network: it has to own the file and the folder so it
+    // can write and replace it.
+    std::os::unix::fs::chown(&settings, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", settings.display()))?;
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).with_context(|| format!("keep {} to the supplicant", settings.display()))?;
+    std::os::unix::fs::chown(home, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", home.display()))?;
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).with_context(|| format!("keep {} to the supplicant", home.display()))?;
     let socket = sockets.join(&cfg.interface);
     // One an earlier run left would answer nothing.
     if socket.exists() {
