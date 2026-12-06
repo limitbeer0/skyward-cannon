@@ -350,12 +350,13 @@ impl Station {
             })
         };
         let Some(ssid_hex) = field("ssid") else { return };
-        let ssid = match hex::decode(&ssid_hex) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = skyward_sys::kmsg(&format!("a kept network's name did not read: {e:#}"));
-                return;
-            }
+        // wpa_supplicant saves an SSID as hex when it contains bytes a
+        // plain string cannot hold, and as the plain name otherwise: an
+        // all-hex name of the wrong length is a plain name too.
+        let ssid = if ssid_hex.len() % 2 == 0 && !ssid_hex.is_empty() && ssid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            hex::decode(&ssid_hex).unwrap_or_else(|_| ssid_hex.into_bytes())
+        } else {
+            ssid_hex.into_bytes()
         };
         let name = String::from_utf8_lossy(&ssid).into_owned();
         let key_mgmt = field("key_mgmt").unwrap_or_default();
