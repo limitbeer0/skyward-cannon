@@ -146,7 +146,7 @@ pub const HOME_TITLE: &str = "Skyward";
 
 /// Where the phone can restart to, and what is said under the name of one
 /// that wants it.
-const REBOOT_TARGETS: [(Text, Option<Text>); 6] = [
+const ALL_REBOOT_TARGETS: [(Text, Option<Text>); 6] = [
     (texts::reboot::target::SYSTEM, None),
     (texts::reboot::target::RECOVERY, None),
     (same("Fastboot"), Some(texts::reboot::target::FASTBOOT_NOTE)),
@@ -154,6 +154,16 @@ const REBOOT_TARGETS: [(Text, Option<Text>); 6] = [
     (same("EDL"), Some(texts::reboot::target::EDL_NOTE)),
     (texts::reboot::target::POWER_OFF, None),
 ];
+
+/// The targets this phone offers, in the order it names them.
+fn reboot_targets(cx: &Ctx) -> Vec<(Text, Option<Text>)> {
+    cx.state
+        .reboot_targets
+        .iter()
+        .filter_map(|name| TARGETS.iter().position(|t| t.name() == name))
+        .filter_map(|i| ALL_REBOOT_TARGETS.get(i).copied())
+        .collect()
+}
 
 /// A canvas for a page `h` tall in the colour `bg`, holding the rows `cx`
 /// asks to be drawn.
@@ -279,7 +289,11 @@ pub fn home(cx: &Ctx) -> Frame {
         Action::Open(Screen::Decrypt),
     ]));
     y = tools.bottom + t.m.card_gap;
-    let target = l.pick(REBOOT_TARGETS[cx.state.reboot].0);
+    let targets = reboot_targets(cx);
+    let target = targets
+        .get(cx.state.reboot)
+        .map(|(title, _)| l.pick(*title))
+        .unwrap_or_default();
     let system = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::WIPE)).icon(RED, Icon::Wipe),
         Row::new(l.pick(texts::page::ADVANCED)).icon(SLATE, Icon::More),
@@ -738,7 +752,7 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
     let mut y = widgets::section_first(&mut c, t, f, top, l.pick(texts::reboot::TO));
-    let rows: Vec<Row> = REBOOT_TARGETS
+    let rows: Vec<Row> = reboot_targets(cx)
         .iter()
         .enumerate()
         .map(|(k, &(title, sub))| {
@@ -750,7 +764,7 @@ pub fn reboot(cx: &Ctx) -> Frame {
         })
         .collect();
     let targets = widgets::list(&mut c, t, f, y, &rows);
-    let picks: Vec<Action> = (0..TARGETS.len()).map(Action::RebootTarget).collect();
+    let picks: Vec<Action> = (0..reboot_targets(cx).len()).map(Action::RebootTarget).collect();
     out.extend(hits(&targets.rows, &picks));
     y = targets.bottom;
     if let Some(slot) = cx.info.slot.filter(|s| *s != Slot::Only) {

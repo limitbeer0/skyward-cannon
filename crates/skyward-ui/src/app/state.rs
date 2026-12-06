@@ -37,6 +37,11 @@ pub struct State {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// Whether the WLAN is to come up as the recovery starts.
+    pub wlan_on: bool,
+    /// Where the reboot page can send this phone, by the names in the
+    /// configuration; the page draws one row for each.
+    pub reboot_targets: Vec<String>,
     pub reboot: usize,
     /// What the wipe page has chosen, by place in [`WIPES`].
     pub wipe: [bool; WIPES.len()],
@@ -211,6 +216,8 @@ impl Default for State {
             vibrate: true,
             vibration: SLIDER_START,
             file_transfer: true,
+            wlan_on: true,
+            reboot_targets: ["system", "recovery", "fastboot", "bootloader", "edl", "off"].map(str::to_string).to_vec(),
             reboot: 0,
             wipe: [false; WIPES.len()],
             cache_partition: false,

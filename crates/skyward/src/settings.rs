@@ -9,6 +9,7 @@ use skyward_block::mount;
 use skyward_ui::settings::{Kept, Settings};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const METADATA: &str = "/metadata";
@@ -57,6 +58,9 @@ pub fn write(settings: &Settings) -> Result<()> {
 
 fn write_file(settings: &Settings) -> Result<()> {
     fs::create_dir_all(FOLDER).with_context(|| format!("make {FOLDER}"))?;
+    // The WLAN's supplicant keeps its networks in a folder under here and
+    // runs as the wifi account; the settings file itself stays root's.
+    fs::set_permissions(FOLDER, fs::Permissions::from_mode(0o755)).with_context(|| format!("open {FOLDER}"))?;
     let mut file = File::create(WRITING).with_context(|| format!("make {WRITING}"))?;
     file.write_all(settings.text().as_bytes()).with_context(|| format!("write {WRITING}"))?;
     file.sync_all().with_context(|| format!("write {WRITING}"))?;
@@ -66,10 +70,16 @@ fn write_file(settings: &Settings) -> Result<()> {
 
 /// Do `work` on /metadata, mounted read-only for the moment where it is not
 /// mounted, as in fastboot, and taken away again after.
-fn with_metadata<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn with_metadata<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     let at = Path::new(METADATA);
     if mount::is_mount_point(at)? {
-        return work();
+        // Already there, but kept read-only: open it just for the write,
+        // then put it back as it was.
+        skyward_vab::metadata_writable(true)?;
+        let done = work();
+        let back = skyward_vab::metadata_writable(false);
+        back?;
+        return done;
     }
     mount::mount_ro(&Path::new(skyward_block::BY_NAME).join("metadata"), at)?;
     let done = work();

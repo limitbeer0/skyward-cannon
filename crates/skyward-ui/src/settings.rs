@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 /// How long settings stand unchanged before they are written, so a slider
 /// dragged across the page is written once, after the hand stops.
-pub const WAIT_MS: u64 = 2000;
+pub const WAIT_MS: u64 = 300;
 
 /// The parts a backup takes, by name, in the order of the backup page.
 const PARTS: [&str; 5] = ["boot", "system", "data", "media", "modem"];
@@ -55,6 +55,10 @@ pub struct Settings {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// The WLAN is switched on as the recovery starts, joining a network
+    /// remembered from before.
+    #[serde(default = "default_wlan_on")]
+    pub wlan_on: bool,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -92,6 +96,13 @@ pub struct Logs {
     pub kinds: Vec<String>,
     /// Where they go: temporary, or storage.
     pub to: String,
+}
+
+/// A phone whose settings file says nothing of the WLAN starts with it
+/// on: the recovery brings it up as it starts, remembering the networks
+/// joined before.
+fn default_wlan_on() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -134,6 +145,7 @@ impl Settings {
             vibrate: state.vibrate,
             vibration: state.vibration,
             file_transfer: state.file_transfer,
+            wlan_on: state.wlan_on,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -196,6 +208,7 @@ impl Settings {
             state.vibration = self.vibration;
         }
         state.file_transfer = self.file_transfer;
+        state.wlan_on = self.wlan_on;
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);

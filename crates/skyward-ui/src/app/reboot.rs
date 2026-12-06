@@ -16,6 +16,20 @@ pub enum Target {
 
 pub const TARGETS: [Target; 6] = [Target::System, Target::Recovery, Target::Fastboot, Target::Bootloader, Target::Edl, Target::PowerOff];
 
+impl Target {
+    /// The name the configuration uses for where the phone restarts.
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::System => "system",
+            Target::Recovery => "recovery",
+            Target::Fastboot => "fastboot",
+            Target::Bootloader => "bootloader",
+            Target::Edl => "edl",
+            Target::PowerOff => "off",
+        }
+    }
+}
+
 /// Where the fastboot page goes, in the order it lists them: the volume
 /// keys move between them and the power key takes one.
 pub const FASTBOOT_CHOICES: [(Text, Action); 4] = [

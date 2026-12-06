@@ -362,6 +362,17 @@ pub struct Device {
     pub model: String,
     #[serde(default = "default_true")]
     pub ab: bool,
+    /// Where the reboot page offers to send the phone, by name: `system`,
+    /// `recovery`, `fastboot`, `bootloader`, `edl`, `off`. All where none
+    /// is named; a phone whose bootloader is a different path from
+    /// fastboot's, as a MediaTek's is, leaves `edl` out when it has no use
+    /// for it.
+    #[serde(default)]
+    pub reboot_targets: Vec<String>,
+    /// Open the data partition as the recovery starts, where a phone keeps
+    /// its files under a key the secure world gives without a password.
+    #[serde(default)]
+    pub decrypt_on_boot: bool,
     /// SoC marketing name shown on the About page.
     #[serde(default)]
     pub soc: Option<Names>,
@@ -608,6 +619,11 @@ impl Service {
 
 fn default_true() -> bool {
     true
+}
+
+/// All the places a phone can restart to, where none is named.
+pub fn all_reboot_targets() -> Vec<String> {
+    ["system", "recovery", "fastboot", "bootloader", "edl", "off"].map(str::to_string).to_vec()
 }
 
 /// One try at the WLAN's writes, which is what a phone whose chip needs
@@ -1196,6 +1212,9 @@ mod tests {
         assert_eq!(cfg.block.fstab_files, ["/vendor/etc/fstab.mt6853", "/vendor/etc/fstab.emmc"], "its table is named after its SoC, not its maker's chipset vendor");
         assert_eq!(cfg.stock.as_ref().map(|s| (s.version.as_str(), s.package.as_str())), Some(("V14.0.6.0.SJECNXM", "")), "the build is known and its recovery hashed; its package's address is not");
         assert_eq!(cfg.backup.efs, ["nvram", "protect1", "protect2", "nvcfg", "nvdata"]);
+        assert!(cfg.device.decrypt_on_boot, "its data partition opens itself");
+        assert!(!cfg.device.reboot_targets.iter().any(|t| t == "edl"), "no EDL on a MediaTek phone");
+        assert_eq!(cfg.device.reboot_targets, ["system", "recovery", "fastboot", "bootloader", "off"]);
         assert_eq!(cfg.update.expect("the Chinese system's update server is the same as the Qualcomm phones' here").server, "https://update.miui.com/updates/miotaV3.php");
         // What is deliberately left out, checked so that adding a guess to
         // the file shows up here instead of passing unnoticed.

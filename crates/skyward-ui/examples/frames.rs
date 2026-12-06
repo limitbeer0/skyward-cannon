@@ -336,6 +336,7 @@ impl<'a> Panel<'a> {
 }
 
 fn info() -> DeviceInfo {
+    let reboot_targets = skyward_config::all_reboot_targets();
     DeviceInfo {
         model: "Xiaomi 13 Ultra".into(),
         codename: "ishtar".into(),

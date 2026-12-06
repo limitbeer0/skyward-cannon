@@ -1245,6 +1245,11 @@ impl<'a> Pages<'a> {
             | Work::SystemStopped => start,
         };
         let mut app = App::new(first, w, h, cfg.display.density as f32 / 160.0);
+        if cfg.device.reboot_targets.is_empty() {
+            app.state.reboot_targets = skyward_config::all_reboot_targets();
+        } else {
+            app.state.reboot_targets = cfg.device.reboot_targets.clone();
+        }
         app.set_screen_corners(cfg.display.corner_radius as f32);
         // The settings kept from the starts before are back before the first
         // frame, and before file transfer starts with its switch and the time
@@ -1412,6 +1417,9 @@ impl<'a> Pages<'a> {
     /// pages start from.
     fn begin(&mut self) -> Result<()> {
         let cfg = self.cfg;
+        if cfg.device.decrypt_on_boot && !matches!(self.request.work, Work::WipeData { .. } | Work::WipeCache { .. } | Work::WipeAb { .. }) {
+            self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);
+        }
         match &self.request.work {
             Work::WipeData { reformat } => {
                 self.eraser = Some(factory_reset(&mut self.app, self.request.keep_memtag_mode, true, reformat.clone())?);
@@ -1515,13 +1523,20 @@ impl<'a> Pages<'a> {
         // The WLAN starts off. Without the bundle of the vendor interface's
         // libraries the supplicant does not start, and the WLAN page says why.
         if let Some(w) = &cfg.wlan {
-            self.app.state.wlan = Some(Wlan::default());
+            let wanted = self.app.state.wlan_on;
+            let mut shown = Wlan::default();
+            shown.power = if wanted { WlanPower::Starting } else { WlanPower::Off };
+            self.app.state.wlan = Some(shown);
             let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
             let libraries = secure::libraries().unwrap_or_else(|e| {
                 let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
                 None
             });
-            self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
+            let worker = wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?;
+            if wanted {
+                worker.send(wlan::Command::On);
+            }
+            self.wlan = Some(worker);
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
@@ -2582,7 +2597,10 @@ impl Pages<'_> {
                 skyward_sys::kmsg("merging the update, as the update page asked")?;
                 self.merger = Some(merge::Merger::start(slot, true)?);
             }
-            Effect::Wlan(on) => wlan_worker(&self.wlan)?.send(if on { wlan::Command::On } else { wlan::Command::Off }),
+            Effect::Wlan(on) => {
+                self.app.state.wlan_on = on;
+                wlan_worker(&self.wlan)?.send(if on { wlan::Command::On } else { wlan::Command::Off })
+            }
             Effect::ScanWlan => {
                 self.scanned_at = Instant::now();
                 wlan_worker(&self.wlan)?.send(wlan::Command::Scan);

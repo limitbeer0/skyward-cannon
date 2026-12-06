@@ -52,6 +52,9 @@ pub struct DeviceInfo {
     pub slot: Option<Slot>,
     pub snapshot: SnapshotState,
     pub boot: Boot,
+    /// Where the reboot page offers to send the phone, in the order the
+    /// configuration names them; all of them where it names none.
+    pub reboot_targets: Vec<String>,
 }
 
 /// `ro.build.version.security_patch`, a calendar date.
@@ -177,6 +180,11 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         slot: skyward_vab::current_slot()?,
         snapshot: skyward_vab::snapshot_state()?,
         boot: Boot { unlocked, verified: skyward_block::boot_param("androidboot.verifiedbootstate")? },
+        reboot_targets: if cfg.device.reboot_targets.is_empty() {
+            skyward_config::all_reboot_targets()
+        } else {
+            cfg.device.reboot_targets.clone()
+        },
     })
 }
 

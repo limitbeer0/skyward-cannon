@@ -34,6 +34,7 @@ pub(super) fn info() -> DeviceInfo {
         slot: None,
         snapshot: SnapshotState::None,
         boot: Boot { unlocked: None, verified: None },
+        reboot_targets: ["system", "recovery", "fastboot", "bootloader", "edl", "off"].map(str::to_string).to_vec(),
     }
 }
 

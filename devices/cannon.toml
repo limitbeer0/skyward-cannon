@@ -15,6 +15,14 @@ model = "Redmi Note 9 5G"
 # No androidboot.slot_suffix, no boot control halves, one of each partition:
 # the phone boots its system as Android's recovery did before A/B.
 ab = false
+# The bootloader is its own path and not fastboot's, and MediaTek's EDL
+# needs a tool on a computer to do anything: the reboot page holds only
+# where the phone can go on its own.
+reboot_targets = ["system", "recovery", "fastboot", "bootloader", "off"]
+# FBE v1 opens the partition and its keys with nothing a user knows; the
+# files of a user whose lock they guard still need their password, which
+# the decrypt page asks for.
+decrypt_on_boot = true
 # TODO: the SoC's marketing name is not read off this phone's own About
 # page, and the page shows exactly what this names, so it is left out rather
 # than written from a datasheet. What is measured is ro.boot.hardware, which

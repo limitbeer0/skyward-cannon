@@ -31,8 +31,11 @@ const FIRMWARE: &str = "/etc/firmware";
 /// Where a partition a firmware file is read from is mounted meanwhile.
 const PARTITIONS: &str = "/skyward/wlan";
 
-/// The supplicant's settings, and the folder of its control socket, in the
-/// recovery service's own folder.
+/// The supplicant works on a copy in the recovery's own folder, which it
+/// can write as the wifi account: /metadata, where the networks are kept
+/// between starts, stays read-only. The copy is taken there when a network
+/// is joined and brought back at the next start.
+const KEPT: &str = "/metadata/skyward/supplicant";
 const HOME: &str = "/skyward/run/supplicant";
 
 /// The user the supplicant takes on as it starts, who has to be able to
@@ -279,6 +282,8 @@ impl Station {
                 if let Err(e) = self.join(&joined, &password) {
                     let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
                     joined.stage = Stage::Failed;
+                } else {
+                    self.save();
                 }
                 self.state.joined = Some(joined);
             }
@@ -289,6 +294,7 @@ impl Station {
                 {
                     self.lost(e);
                 }
+                self.save();
                 self.state.joined = None;
             }
         }
@@ -377,6 +383,27 @@ impl Station {
             r.control.order(&c)?;
         }
         r.control.order(&format!("SELECT_NETWORK {id}"))
+    }
+
+    /// Let the supplicant write the networks it keeps to the file on
+    /// /metadata, where the next start reads them.
+    fn save(&self) {
+        let Some(r) = &self.running else { return };
+        // Let the supplicant write what it holds into its own file, then
+        // keep that file on /metadata, where the next start reads it.
+        if let Err(e) = r.control.order("SAVE_CONFIG") {
+            let _ = skyward_sys::kmsg(&format!("the supplicant did not write its networks: {e:#}"));
+        }
+        let from = Path::new(HOME).join("wpa_supplicant.conf");
+        let done = crate::settings::with_metadata(|| {
+            fs::create_dir_all(KEPT).with_context(|| format!("make {KEPT}"))?;
+            let to = Path::new(KEPT).join("wpa_supplicant.conf");
+            let bytes = fs::read(&from).with_context(|| format!("read {}", from.display()))?;
+            fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))
+        });
+        if let Err(e) = done {
+            let _ = skyward_sys::kmsg(&format!("the networks were not kept: {e:#}"));
+        }
     }
 
     /// Read what the supplicant has told.
@@ -863,9 +890,22 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     fs::set_permissions(home, fs::Permissions::from_mode(0o755)).with_context(|| format!("open {} to the supplicant", home.display()))?;
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
+    // The supplicant keeps networks in a file it can write here. Bring
+    // back the one a previous start kept, if any.
     let settings = home.join("wpa_supplicant.conf");
-    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display()))
-        .with_context(|| format!("write {}", settings.display()))?;
+    let kept_settings = Path::new(KEPT).join("wpa_supplicant.conf");
+    if !settings.exists() {
+        match fs::read(&kept_settings) {
+            Ok(kept) => fs::write(&settings, kept).with_context(|| format!("write {}", settings.display()))?,
+            Err(_) => fs::write(&settings, format!("ctrl_interface={}
+update_config=1
+p2p_disabled=1
+pmf=1
+sae_pwe=2
+", sockets.display()))
+                .with_context(|| format!("write {}", settings.display()))?,
+        }
+    }
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);
     // One an earlier run left would answer nothing.

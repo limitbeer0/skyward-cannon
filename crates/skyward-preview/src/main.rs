@@ -1590,6 +1590,7 @@ fn whole_page(app: &mut App, f: &Fonts, info: &DeviceInfo) -> Canvas {
 /// Xiaomi 17 Ultra by Leica as `skyward info` read it on 2026-10-18 (the
 /// config supplies the SoC name, panel and screen size).
 fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
+    let reboot_targets = if cfg.device.reboot_targets.is_empty() { skyward_config::all_reboot_targets() } else { cfg.device.reboot_targets.clone() };
     DeviceInfo {
         model: "Xiaomi 17 Ultra by Leica".into(),
         codename: cfg.device.codename.clone(),
