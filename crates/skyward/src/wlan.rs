@@ -323,34 +323,68 @@ impl Station {
         }
     }
 
-    /// Select a network the supplicant already knows, so a restart joins
-    /// one the user joined before without asking for its password again.
-    fn use_remembered_network(&self) {
-        let Some(r) = &self.running else { return };
-        let known = match r.control.ask("LIST_NETWORKS") {
-            Ok(list) => list,
+    /// Join a network kept from a previous start, using the same steps a
+    /// user's join takes. The supplicant does not select a saved network
+    /// itself, and it may not have loaded one by the time it is up, so
+    /// read the kept file here and give the network back to it.
+    fn use_remembered_network(&mut self) {
+        let text = match fs::read_to_string(Path::new(HOME).join("wpa_supplicant.conf")) {
+            Ok(t) => t,
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!("the kept networks were not read: {e:#}"));
                 return;
             }
         };
-        // Each line is "id  flags  ssid"; pick one that is enabled, whose
-        // second field has no DISABLED word in it.
-        let pick = known
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let id = parts.next()?;
-                let flags = parts.next().unwrap_or_default();
-                (flags.contains("CURRENT") || !flags.contains("DISABLED")).then_some(id)
+        // The file wpa_supplicant writes has one network= block per
+        // network, with tab-indented key=value lines.
+        let block = text.split("network={").nth(1).and_then(|b| b.split('}').next());
+        let Some(block) = block else {
+            let _ = skyward_sys::kmsg("no kept network to join");
+            return;
+        };
+        let field = |name: &str| -> Option<String> {
+            block.lines().find_map(|line| {
+                let line = line.trim();
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == name).then(|| value.trim().trim_matches('"').to_string())
             })
-            .next();
-        let Some(id) = pick else { return };
-        if let Err(e) = r.control.order(&format!("SELECT_NETWORK {id}")) {
-            let _ = skyward_sys::kmsg(&format!("the kept network {id} was not selected: {e:#}"));
+        };
+        let Some(ssid_hex) = field("ssid") else { return };
+        let ssid = match hex::decode(&ssid_hex) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("a kept network's name did not read: {e:#}"));
+                return;
+            }
+        };
+        let name = String::from_utf8_lossy(&ssid).into_owned();
+        let key_mgmt = field("key_mgmt").unwrap_or_default();
+        let security = if key_mgmt.contains("SAE") && key_mgmt.contains("PSK") {
+            Security::PskSae
+        } else if key_mgmt.contains("SAE") {
+            Security::Sae
+        } else if key_mgmt.contains("PSK") {
+            Security::Psk
+        } else if key_mgmt.contains("OWE") {
+            Security::Owe
+        } else {
+            Security::Open
+        };
+        let password = field("psk").or_else(|| field("sae_password")).unwrap_or_default();
+        let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
+        match self.join(&joined, &password) {
+            Ok(()) => {
+                self.state.joined = Some(joined);
+                let _ = skyward_sys::kmsg(&format!("joined the kept network {}", self.state.joined.as_ref().unwrap().name));
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("the kept network did not join: {e:#}"));
+                joined.stage = Stage::Failed;
+                self.state.joined = Some(joined);
+            }
         }
     }
+
 
     fn start(&self) -> Result<Running> {
         bring_up(&self.cfg, &self.modules, self.libraries.as_deref())?;
