@@ -307,7 +307,13 @@ impl Station {
         self.state.power = Power::Starting;
         self.tell.tell(Report::Wlan(self.state.clone()));
         match self.start() {
-            Ok(r) => {
+            Ok(mut r) => {
+                // A network kept from before is in the file the supplicant
+                // read as it started. Ask it to use one, rather than wait
+                // for someone to choose it on the page.
+                if let Err(e) = r.control.order("RECONNECT") {
+                    let _ = skyward_sys::kmsg(&format!("no remembered network to reconnect: {e:#}"));
+                }
                 self.running = Some(r);
                 self.state.power = Power::On;
                 self.command(Command::Scan);
