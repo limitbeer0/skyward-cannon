@@ -307,21 +307,48 @@ impl Station {
         self.state.power = Power::Starting;
         self.tell.tell(Report::Wlan(self.state.clone()));
         match self.start() {
-            Ok(mut r) => {
-                // A network kept from before is in the file the supplicant
-                // read as it started. Ask it to use one, rather than wait
-                // for someone to choose it on the page.
-                if let Err(e) = r.control.order("RECONNECT") {
-                    let _ = skyward_sys::kmsg(&format!("no remembered network to reconnect: {e:#}"));
-                }
+            Ok(r) => {
                 self.running = Some(r);
                 self.state.power = Power::On;
+                // A network kept from before is in the file the supplicant
+                // read as it started. It does not pick one on its own:
+                // choose the first enabled one, as joining by hand does.
+                self.use_remembered_network();
                 self.command(Command::Scan);
             }
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!("the WLAN did not come up: {e:#}"));
                 self.state.power = Power::Failed(format!("{e:#}"));
             }
+        }
+    }
+
+    /// Select a network the supplicant already knows, so a restart joins
+    /// one the user joined before without asking for its password again.
+    fn use_remembered_network(&self) {
+        let Some(r) = &self.running else { return };
+        let known = match r.control.ask("LIST_NETWORKS") {
+            Ok(list) => list,
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("the kept networks were not read: {e:#}"));
+                return;
+            }
+        };
+        // Each line is "id  flags  ssid"; pick one that is enabled, whose
+        // second field has no DISABLED word in it.
+        let pick = known
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let id = parts.next()?;
+                let flags = parts.next().unwrap_or_default();
+                (flags.contains("CURRENT") || !flags.contains("DISABLED")).then_some(id)
+            })
+            .next();
+        let Some(id) = pick else { return };
+        if let Err(e) = r.control.order(&format!("SELECT_NETWORK {id}")) {
+            let _ = skyward_sys::kmsg(&format!("the kept network {id} was not selected: {e:#}"));
         }
     }
 
