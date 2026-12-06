@@ -65,6 +65,10 @@ pub struct DeviceConfig {
     /// The vibration motor's click, on phones that have one.
     #[serde(default)]
     pub haptics: Option<Haptics>,
+    /// The phone's USB controller, on a phone whose takes less than the
+    /// recovery asks of it in one request.
+    #[serde(default)]
+    pub usb: Option<Usb>,
     /// The recovery's own logd, on phones whose recovery leaves out
     /// libraries it needs.
     #[serde(default)]
@@ -111,12 +115,50 @@ pub struct Stock {
 /// wpa_supplicant, which joins networks.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Wlan {
-    /// The driver's kernel modules; what they depend on loads first.
+    /// The kernel modules loaded first: on a phone whose WLAN comes up in
+    /// stages they are the connectivity chip's own core, which the stages
+    /// after rest on. What they depend on loads first.
     pub modules: Vec<String>,
+    /// A program of the phone's own that readies what the modules made,
+    /// which its init runs once to its end before the WLAN's own modules
+    /// load, as MediaTek's loader reads its chip. It has to end well.
+    #[serde(default)]
+    pub readies: Option<Service>,
+    /// The WLAN driver's own kernel modules, loaded once `readies` has
+    /// ended. A phone whose driver is among the first modules names none.
+    #[serde(default)]
+    pub driver: Vec<String>,
+    /// Partitions the chip's own programs read as the driver comes up, which
+    /// a recovery does not keep mounted otherwise. They are mounted
+    /// read-only, and only where nothing is mounted already.
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    /// The nodes the drivers make as they load, and the accounts the
+    /// phone's own programs open them under. A recovery's ueventd makes
+    /// them root's alone; its init hands its own over as it boots, and a
+    /// driver's are handed over here as they are made.
+    #[serde(default)]
+    pub nodes: Vec<Owners>,
+    /// Programs the phone's own init keeps running for its WLAN, started
+    /// once the modules are in and started again should one end, as the one
+    /// that writes the chip's settings.
+    #[serde(default)]
+    pub programs: Vec<Service>,
+    /// The property one of them sets once it has written the chip's
+    /// settings, which it does a moment after the driver's node is there.
+    /// The switch-on waits for it, for a while.
+    #[serde(default)]
+    pub settings: Option<Property>,
     /// What is written once they are in, each value to its file, such as
     /// what tells a platform driver it may start the chip.
     #[serde(default)]
     pub writes: Vec<Write>,
+    /// How many times the writes are made before the interface is given up
+    /// on. A chip whose connectivity part has only just been started
+    /// calibrates as it is first switched on, which the write is answered
+    /// with an error for, though the chip goes on starting.
+    #[serde(default = "one_try")]
+    pub attempts: u32,
     /// Files the driver asks the kernel's firmware loader for that are not
     /// where the loader looks in a recovery.
     #[serde(default)]
@@ -143,6 +185,16 @@ pub struct Wlan {
 pub struct Write {
     pub path: String,
     pub value: String,
+}
+
+/// A partition mounted read-only for the WLAN's own programs, at the folder
+/// the phone's table mounts it at.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Mount {
+    /// The partition's name, without the slot it is of.
+    pub partition: String,
+    /// The folder the phone's own table mounts it at.
+    pub at: String,
 }
 
 /// The partition holding the firmware images of a phone's processors and
@@ -259,6 +311,16 @@ pub struct Haptics {
 pub struct Strength {
     pub lightest: f32,
     pub strongest: f32,
+}
+
+/// The phone's USB controller, on a phone whose takes less than the
+/// recovery asks of it in one request.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Usb {
+    /// The most bytes one request moves. MediaTek's controller takes no
+    /// more than 65532 at a time and answers a longer request as not
+    /// supported, where the recovery moves a megabyte in one request.
+    pub longest_request: usize,
 }
 
 /// What the recovery's own logd, which keeps what programs log for
@@ -494,6 +556,35 @@ pub fn capability(name: &str) -> Option<u32> {
     CAPABILITIES.iter().position(|c| *c == name).map(|n| n as u32)
 }
 
+/// Check a program of the phone's own, as any section that starts one
+/// writes it.
+fn check_program(what: &str, s: &Service) -> Result<()> {
+    ensure!(s.user.is_none() || !s.groups.is_empty(), "{what} {}: a program given a user is given its group too", s.path);
+    for name in s.user.iter().chain(&s.groups) {
+        ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "{what} {}: {name:?} is not an account's name", s.path);
+    }
+    for name in &s.capabilities {
+        ensure!(capability(name).is_some(), "{what} {}: {name} is not a capability init knows", s.path);
+    }
+    Ok(())
+}
+
+/// Check a run of the phone's own files given to an account, as any section
+/// that names one writes them.
+fn check_given(what: &str, runs: &[Owners]) -> Result<()> {
+    for run in runs {
+        for name in [&run.user, &run.group] {
+            ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "{what} {name:?} is not an account's name");
+        }
+        ensure!(run.mode <= 0o7777, "{what} mode {:o} is not a file's mode", run.mode);
+        ensure!(!run.paths.is_empty(), "{what} the run for {}:{} names no file", run.user, run.group);
+        for file in &run.paths {
+            ensure!(phone_file(file), "{what} paths: {file} is not an absolute path to a file");
+        }
+    }
+    Ok(())
+}
+
 /// A property of the installed system, and a value it may have.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Property {
@@ -517,6 +608,12 @@ impl Service {
 
 fn default_true() -> bool {
     true
+}
+
+/// One try at the WLAN's writes, which is what a phone whose chip needs
+/// nothing more than them gets.
+fn one_try() -> u32 {
+    1
 }
 
 fn default_os_version_prop() -> String {
@@ -641,13 +738,7 @@ impl DeviceConfig {
             );
         }
         for s in &cfg.services {
-            ensure!(s.user.is_none() || !s.groups.is_empty(), "[[service]] {}: a program given a user is given its group too", s.path);
-            for name in s.user.iter().chain(&s.groups) {
-                ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[[service]] {}: {name:?} is not an account's name", s.path);
-            }
-            for name in &s.capabilities {
-                ensure!(capability(name).is_some(), "[[service]] {}: {name} is not a capability init knows", s.path);
-            }
+            check_program("[[service]]", s)?;
         }
         for folder in &cfg.backup.data_skipped {
             ensure!(phone_below(folder), "[backup] data_skipped: {folder} is not a path from the top of {DATA}");
@@ -665,21 +756,15 @@ impl DeviceConfig {
                 );
             }
         }
+        if let Some(usb) = &cfg.usb {
+            ensure!(usb.longest_request >= 1024, "[usb] longest_request: {} is less than a packet, which is 1024 bytes at most", usb.longest_request);
+        }
         if let Some(logd) = &cfg.logd {
             for library in &logd.libraries {
                 ensure!(phone_file(library), "[logd] libraries: {library} is not an absolute path to a file");
             }
         }
-        for owners in &cfg.owners {
-            for name in [&owners.user, &owners.group] {
-                ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[[owners]] {name:?} is not an account's name");
-            }
-            ensure!(owners.mode <= 0o7777, "[[owners]] mode {:o} is not a file's mode", owners.mode);
-            ensure!(!owners.paths.is_empty(), "[[owners]] for {}:{} names no file", owners.user, owners.group);
-            for file in &owners.paths {
-                ensure!(phone_file(file), "[[owners]] paths: {file} is not an absolute path to a file");
-            }
-        }
+        check_given("[[owners]]", &cfg.owners)?;
         if let Some(stock) = &cfg.stock {
             ensure!(!stock.version.is_empty(), "[stock] version: a build's version is named");
             // A phone whose full package no one has measured a download
@@ -703,6 +788,23 @@ impl DeviceConfig {
         }
         if let Some(wlan) = &cfg.wlan {
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
+            ensure!(wlan.attempts >= 1, "[wlan] attempts: {} is not a number of tries", wlan.attempts);
+            check_given("[wlan] nodes", &wlan.nodes)?;
+            for mount in &wlan.mounts {
+                ensure!(!mount.partition.is_empty() && !mount.partition.contains('/'), "[wlan] mounts: {} is not a partition's name", mount.partition);
+                ensure!(phone_file(&mount.at), "[wlan] mounts: {} is not an absolute path to mount at", mount.at);
+            }
+            if let Some(settings) = &wlan.settings {
+                ensure!(!settings.property.is_empty() && !settings.property.contains(char::is_whitespace), "[wlan] settings: {:?} is not a property's name", settings.property);
+            }
+            if let Some(readies) = &wlan.readies {
+                check_program("[wlan] readies", readies)?;
+                let waits = readies.ready_property.is_some() || readies.ready_service.is_some() || readies.ready_hardware_service.is_some();
+                ensure!(!waits && readies.registers.is_empty(), "[wlan] readies {}: a program run once is ready when it ends, and registers nothing", readies.path);
+            }
+            for program in &wlan.programs {
+                check_program("[wlan] programs", program)?;
+            }
             for file in &wlan.firmware {
                 ensure!(phone_below(&file.name), "[wlan] firmware: {} is not a name from the top of the loader's folders", file.name);
                 match &file.partition {
@@ -842,6 +944,16 @@ mod tests {
             let s = format!("{resonance}\nstrength = {{ lightest = {lightest:?}, strongest = {strongest:?} }}");
             assert!(with(&s).is_err(), "{lightest} to {strongest} is refused");
         }
+    }
+
+    #[test]
+    fn a_controller_takes_at_least_a_packets_worth_in_one_request() {
+        let with = |body: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[usb]\n{body}\n"));
+        assert!(with("longest_request = 65532").is_ok(), "as much as MediaTek's controller takes");
+        assert!(with("longest_request = 1048576").is_ok(), "more than the recovery asks says nothing");
+        assert!(with("longest_request = 1024").is_ok(), "one packet of the largest size");
+        assert!(with("longest_request = 512").is_err(), "less than a packet at SuperSpeed");
+        assert!(with("").is_err(), "nothing is said of what it takes");
     }
 
     #[test]
@@ -1093,6 +1205,7 @@ mod tests {
             Some(Some("/sys/class/leds/vibrator".into())),
             "its motor runs through the LED class, which takes no force-feedback events"
         );
+        assert_eq!(cfg.usb.map(|usb| usb.longest_request), Some(65532), "its USB controller takes no longer a request");
         assert_eq!(
             cfg.services.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
             [
@@ -1112,6 +1225,40 @@ mod tests {
         assert!(cfg.partitions.mounted.is_empty(), "no additional filesystem is mounted");
         assert_eq!(cfg.owners.len(), 3, "the TEE nodes are handed to the services' accounts");
         assert_eq!(cfg.owners[0].paths, ["/dev/ut_keymaster"]);
+    }
+
+    #[test]
+    fn cannon_brings_its_wlan_up_in_stages() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/cannon.toml")).unwrap();
+        let wlan = cfg.wlan.expect("cannon brings its WLAN up");
+        assert_eq!(wlan.modules, ["wmt_drv", "connfem"], "the connectivity chip's core loads first");
+        assert_eq!(wlan.readies.as_ref().map(|r| r.path.as_str()), Some("/vendor/bin/wmt_loader"), "and is readied before the WLAN's own modules load");
+        assert_eq!(wlan.driver, ["wmt_chrdev_wifi", "wlan_drv_gen4m"]);
+        assert_eq!(
+            wlan.programs.iter().map(|p| (p.path.as_str(), p.user.as_deref())).collect::<Vec<_>>(),
+            [("/vendor/bin/wmt_launcher", None), ("/vendor/bin/wlan_assistant", Some("wifi"))],
+            "the launcher and the assistant keep running from then on, the launcher as root: the chip's node is root's alone"
+        );
+        assert_eq!(wlan.mounts, [Mount { partition: "nvdata".into(), at: "/mnt/vendor/nvdata".into() }], "the assistant reads the chip's settings from there");
+        assert_eq!(wlan.nodes, [Owners { user: "wifi".into(), group: "wifi".into(), mode: 0o660, paths: vec!["/dev/wmtWifi".into()] }], "as the account the phone gives the node to");
+        assert_eq!(wlan.settings, Some(Property { property: "vendor.mtk.nvram.ready".into(), value: "1".into() }), "and says so once it has written them");
+        assert_eq!(wlan.writes, [Write { path: "/dev/wmtWifi".into(), value: "1on".into() }]);
+        assert!(wlan.attempts > 1, "the switch-on is made more than once");
+    }
+
+    #[test]
+    fn a_phone_that_says_nothing_of_them_is_switched_on_once_and_mounts_nothing() {
+        let base = "[device]\ncodename = \"x\"\n[wlan]\nmodules = []\ninterface = \"wlan0\"\n\
+                    supplicant = \"/vendor/bin/hw/wpa_supplicant\"\nservice = \"s\"\nprobe = \"http://x/generate_204\"\n";
+        let cfg = DeviceConfig::parse(base).unwrap();
+        let wlan = cfg.wlan.expect("the section is there");
+        assert_eq!(wlan.attempts, 1, "one try");
+        assert!(wlan.readies.is_none() && wlan.driver.is_empty() && wlan.programs.is_empty(), "the modules it names are the whole driver");
+        assert!(wlan.mounts.is_empty() && wlan.nodes.is_empty() && wlan.settings.is_none(), "nothing to mount, hand over or wait for");
+        assert!(DeviceConfig::parse(&format!("{base}attempts = 0\n")).is_err(), "no tries at all is not a number of tries");
+        let staged = DeviceConfig::parse(&format!( "{base}readies = {{ path = \"/vendor/bin/a\" }}\nattempts = 2\n")).unwrap();
+        let staged = staged.wlan.unwrap();
+        assert_eq!((staged.attempts, staged.readies.as_ref().map(|r| r.oneshot)), (2, Some(false)), "it is run once whatever the section says");
     }
 
     #[test]

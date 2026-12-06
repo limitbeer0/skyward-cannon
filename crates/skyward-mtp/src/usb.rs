@@ -31,6 +31,18 @@ const CHUNK: usize = 1 << 20;
 /// What a command is read into; one is a single short packet.
 const COMMAND_MAX: usize = 512;
 
+/// How much one request moves, where the controller takes `longest` at
+/// most in one, if the phone says: a megabyte, else the most whole packets
+/// of `packet` bytes under that.
+fn piece(longest: Option<usize>, packet: usize) -> usize {
+    match longest {
+        None => CHUNK,
+        // A packet always goes, whatever the limit says of it.
+        Some(most) => CHUNK.min((most / packet).max(1) * packet),
+    }
+}
+
+
 // From linux/usb/functionfs.h and linux/usb/ch9.h.
 const DESCRIPTORS_MAGIC_V2: u32 = 3;
 const STRINGS_MAGIC: u32 = 2;
@@ -468,6 +480,9 @@ pub struct Port {
     enabled: bool,
     /// A packet's size on the bulk endpoints at the speed connected at.
     packet: usize,
+    /// The most one request moves as the phone's controller takes it, on a
+    /// phone whose takes less than a megabyte; otherwise none.
+    longest: Option<usize>,
     /// The device status reports a cancelled transaction, once.
     cancelled: bool,
     /// The command being read, kept while the phone attends to something
@@ -481,8 +496,10 @@ pub struct Port {
 impl Port {
     /// Hand the kernel the function's descriptors, which it needs before
     /// init can bind the function, and open its endpoints; `wake` is what
-    /// the phone wakes the function's thread with.
-    pub fn open(wake: RawFd) -> Result<Port> {
+    /// the phone wakes the function's thread with, and `longest` is the
+    /// most the phone's controller moves in one request, where that is
+    /// less than the recovery would ask.
+    pub fn open(wake: RawFd, longest: Option<usize>) -> Result<Port> {
         let ep0 = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(EP0).with_context(|| format!("open {EP0}"))?;
         (&ep0).write_all(descriptors().as_bytes()).context("write the MTP descriptors")?;
         (&ep0).write_all(strings().as_bytes()).context("write the MTP strings")?;
@@ -505,6 +522,7 @@ impl Port {
             wake,
             enabled: false,
             packet: 512,
+            longest,
             cancelled: false,
             reading: None,
             events: VecDeque::new(),
@@ -840,11 +858,16 @@ impl Port {
         Ok(())
     }
 
+    /// How much one request of a data phase moves on this port.
+    fn piece(&self) -> usize {
+        piece(self.longest, self.packet)
+    }
+
     /// Send `bytes` whole, ending with a packet of nothing where they fill
     /// their last packet, so the computer knows the data is complete.
     fn send_whole(&mut self, bytes: &mut [u8], stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
-        for piece in bytes.chunks_mut(CHUNK) {
-            self.transfer(piece, true, stop)?;
+        for part in bytes.chunks_mut(self.piece()) {
+            self.transfer(part, true, stop)?;
         }
         if bytes.len().is_multiple_of(self.packet) {
             self.transfer(&mut [], true, stop)?;
@@ -870,7 +893,7 @@ impl Port {
     /// shorter than it was a moment ago halts the transfer.
     #[allow(clippy::too_many_arguments)]
     pub fn send_file(&mut self, code: u16, transaction: u32, file: &File, offset: u64, length: u64, stop: &mut dyn FnMut() -> bool) -> Result<(), Halt> {
-        let mut bufs = [vec![0u8; CHUNK], vec![0u8; CHUNK]];
+        let mut bufs = [vec![0u8; self.piece()], vec![0u8; self.piece()]];
         let end = offset + length;
         let mut at = offset;
         // Fill a buffer from `start` with what comes next of the file: how
@@ -937,7 +960,8 @@ impl Port {
         unbounded: bool,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<(Header, u64, Option<io::Error>), Halt> {
-        let mut bufs = [vec![0u8; CHUNK], vec![0u8; CHUNK]];
+        // A piece is whole packets, so a length cut to it needs no rounding.
+        let mut bufs = [vec![0u8; self.piece()], vec![0u8; self.piece()]];
         // The first piece, past any packet of nothing that ended the data
         // before.
         let first = loop {
@@ -974,8 +998,8 @@ impl Port {
             // The next piece goes on the bus while this one goes to `sink`.
             let next = if more {
                 let asked = match left {
-                    Some(l) => (l as usize).min(CHUNK).next_multiple_of(self.packet).min(CHUNK),
-                    None => CHUNK,
+                    Some(l) => (l as usize).min(bufs[0].len()),
+                    None => bufs[0].len(),
                 };
                 // Safety: the other buffer stays put until the wait below,
                 // or giving the request up, has seen it end.
@@ -1042,5 +1066,24 @@ impl Port {
         self.stop_reading()?;
         self.cancelled = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{piece, CHUNK};
+
+    /// A controller that takes less is asked for whole packets under what
+    /// it takes, and one the phone says nothing of for a megabyte.
+    #[test]
+    fn a_piece_is_whole_packets_under_what_the_controller_takes() {
+        assert_eq!(piece(None, 512), CHUNK, "nothing said of it");
+        assert_eq!(piece(Some(1 << 20), 512), CHUNK, "a megabyte taken");
+        assert_eq!(piece(Some(1 << 24), 512), CHUNK, "more than the recovery asks says nothing");
+        assert_eq!(piece(Some(65532), 512), 65024, "MediaTek's controller at high speed: 127 packets");
+        assert_eq!(piece(Some(65532), 1024), 64512, "at SuperSpeed: 63 packets");
+        assert_eq!(piece(Some(65532), 64), 65472, "at full speed: 1023 packets");
+        assert_eq!(piece(Some(1024), 1024), 1024, "one packet of the largest size");
+        assert_eq!(piece(Some(600), 1024), 1024, "a packet goes whatever the limit says of it");
     }
 }

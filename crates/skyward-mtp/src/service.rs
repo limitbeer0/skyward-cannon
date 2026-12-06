@@ -69,10 +69,12 @@ pub struct Service {
 
 impl Service {
     /// Set the MTP function up and serve it: init can bind it from now on,
-    /// and the computer finds no storage until one is offered.
-    pub fn start(device: Device, zone: TimeZone) -> Result<Service> {
+    /// and the computer finds no storage until one is offered. `longest` is
+    /// the most the phone's controller moves in one request, where that is
+    /// less than a megabyte.
+    pub fn start(device: Device, zone: TimeZone, longest: Option<usize>) -> Result<Service> {
         let (messages, asked) = worker::telling().context("make the MTP thread's wake pipe")?;
-        let port = Port::open(asked.fd())?;
+        let port = Port::open(asked.fd(), longest)?;
         let stop = Arc::new(AtomicBool::new(false));
         let responder = Responder::new(device, zone, stop.clone());
         let mail = Mailbox { asked, pending: VecDeque::new(), stop: stop.clone() };

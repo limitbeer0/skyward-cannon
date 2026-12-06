@@ -159,7 +159,8 @@ impl Transfer {
             name: info.model.clone(),
             battery: Box::new(|| skyward_info::battery_now().ok().flatten().map(|b| b.level)),
         };
-        let service = skyward_mtp::Service::start(device, zone.clone())?;
+        let longest = cfg.usb.map(|usb| usb.longest_request);
+        let service = skyward_mtp::Service::start(device, zone.clone(), longest)?;
         skyward_sys::usb::set_mtp(true);
         Ok(Transfer { service, offered: false, zone: zone.clone() })
     }

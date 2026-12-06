@@ -116,32 +116,68 @@ group = "drmrpc"
 mode = 0o666
 paths = ["/dev/isee_tee0"]
 
-# TODO: this WLAN is a guess, never brought up in a recovery on this phone.
-# It is not Qualcomm's cnss — there is no /sys/kernel/cnss/fs_ready — but
-# MediaTek's WMT over a MT6631/MT6635, whose modules the vendor partition
-# carries: wmt_drv.ko, wmt_chrdev_wifi.ko, wlan_drv_gen4m.ko,
-# bt_drv_connac1x.ko, connfem.ko, gps_drv.ko, fmradio_drv_mt6631_6635.ko.
-# The order below is the order they depend on each other in as their names
-# say (the WMT bus, then its WLAN chardevice, then the driver), which is not
-# the same as their modules.dep saying it; what WMT needs besides the modules
-# is unmeasured, and the switch it is told to bring the chip up by is
-# /dev/wmtWifi with a value of the form "1on" — the node's name and the value
-# are what a MTK kernel answers to, not what was read off this phone.
+# MediaTek's connectivity, measured on the phone 2026-12-05 from
+# /vendor/etc/init (init.wmt_drv.rc, init.connfem.rc, init_connectivity.rc,
+# init.wlan_drv.rc, wlan_assistant.rc), from its kernel's
+# drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_cdev_wifi.c, and by
+# bringing the WLAN up in the recovery in that order.
 #
-# The supplicant is the vendor's own, and of the older kind: the vendor
-# partition carries android.hardware.wifi.supplicant@1.0..1.4.so and no AIDL
-# one, so the service below is named HIDL's way, where the Qualcomm phones
-# here name AIDL's. Whether the recovery's directory takes a description of
-# that kind is the WLAN task's to try before this is believed; joining a
-# network has not been attempted.
+# The WLAN comes up in stages, as its own init brings it up as it boots: the
+# chip's core (wmt_drv) and its front end (connfem) load first; its loader
+# then reads the chip once, says it is MT6631, and ends; only then does the
+# phone load the WLAN's own modules, on the property the loader sets. With
+# the loader skipped the chip's switch refuses the WLAN with EIO, which is
+# what the first try here found.
+#
+# The loader runs as root: it opens /dev/wmtdetect, which the recovery's
+# ueventd makes root's alone, and the node would have to be handed over
+# before the WLAN's own modules are in.
 [wlan]
-modules = ["wmt_drv", "wmt_chrdev_wifi", "wlan_drv_gen4m"]
+modules = ["wmt_drv", "connfem"]
+readies = { path = "/vendor/bin/wmt_loader", libraries = ["/vendor/lib64", "/system_root/system/lib64"] }
+driver = ["wmt_chrdev_wifi", "wlan_drv_gen4m"]
+
+# The launcher gives the chip its patch from the firmware folder, and stays
+# running: a chip with no patch in it refuses the WLAN with EIO too. The
+# assistant writes the chip's settings from the nvdata partition to the
+# driver once /dev/wmtWifi is there, as the wifi account the phone's
+# ueventd gives the node to, and sets vendor.mtk.nvram.ready once it has:
+# the switch-on waits for that.
+mounts = [{ partition = "nvdata", at = "/mnt/vendor/nvdata" }]
+nodes = [{ user = "wifi", group = "wifi", mode = 0o660, paths = ["/dev/wmtWifi"] }]
+settings = { property = "vendor.mtk.nvram.ready", value = "1" }
+
+# The chip's switch reads the first character alone: 1 turns the WLAN on.
+# It was taken on the first try with the chip readied before; the tries
+# are for a chip that has only just been started and calibrates as it is
+# first switched on, which no measurement on this phone has seen.
 writes = [{ path = "/dev/wmtWifi", value = "1on" }]
+attempts = 3
 interface = "wlan0"
 supplicant = "/vendor/bin/hw/wpa_supplicant"
 libraries = ["/system/lib64", "/vendor/lib64"]
+# The vendor's own, and of the older kind: the vendor partition carries
+# android.hardware.wifi.supplicant@1.0..1.4.so and no AIDL one, so the
+# service below is named HIDL's way, where the Qualcomm phones here name
+# AIDL's.
 service = "android.hardware.wifi.supplicant@1.0::ISupplicant/default"
 probe = "http://connect.rom.miui.com/generate_204"
+
+# The launcher runs as root, as the loader does and for the same reason: it
+# opens /dev/stpwmt, which the recovery's ueventd makes root's alone. As the
+# system account the phone's own init gives it, it started, opened nothing
+# of the chip's, and every try of the switch was refused (measured
+# 2026-12-06).
+[[wlan.programs]]
+path = "/vendor/bin/wmt_launcher"
+args = ["-p", "/vendor/firmware/", "-o", "1"]
+libraries = ["/vendor/lib64", "/system_root/system/lib64"]
+
+[[wlan.programs]]
+path = "/vendor/bin/wlan_assistant"
+libraries = ["/vendor/lib64", "/system_root/system/lib64"]
+user = "wifi"
+groups = ["system"]
 
 # TODO: the two libraries are taken from nezha, whose stock recovery leaves
 # them out of its own library folder so its logd ends as soon as init starts
@@ -225,6 +261,15 @@ logs = [
 # on this phone, is played as that timer's: every click is 25 ms.
 [haptics]
 leds = "/sys/class/leds/vibrator"
+
+# The USB controller, MediaTek's, takes no request longer than 65532 bytes,
+# the GPD_BUF_SIZE of its driver (drivers/usb/mtu3/mtu3_gadget.c), and
+# answers a longer one as not supported. The file transfer moves a megabyte
+# in one request where it may, and a computer's session broke at its first
+# data phase, which for Windows is a property it sets as it opens the
+# session (measured 2026-12-06).
+[usb]
+longest_request = 65532
 
 # No [[service]] was written here until the chain was measured on the phone
 # itself (2026-11-01): the system's own directory program reaches its

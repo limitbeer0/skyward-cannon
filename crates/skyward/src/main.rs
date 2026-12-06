@@ -237,6 +237,13 @@ enum Cmd {
         /// package, or a partition image.
         file: PathBuf,
     },
+    /// Bring the WLAN up as its page does when its switch is turned on, and
+    /// list the networks a scan finds, for a phone reached over adb.
+    #[cfg(target_os = "android")]
+    Wlan {
+        #[arg(long, default_value = "/skyward/device.toml")]
+        config: std::path::PathBuf,
+    },
     /// Drive the panel and touchscreen with the recovery UI.
     #[cfg(target_os = "android")]
     Ui {
@@ -496,6 +503,13 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "android")]
         Cmd::Install { file } => install(&file),
+        #[cfg(target_os = "android")]
+        Cmd::Wlan { config } => {
+            let cfg = DeviceConfig::load(&config)?;
+            let libraries = secure::libraries()?;
+            let wlan = cfg.wlan.as_ref().context("the device describes no WLAN")?;
+            wlan::bring_up_and_scan(wlan, &module_folders(&cfg)?, libraries.as_deref())
+        }
         #[cfg(target_os = "android")]
         Cmd::Ui { config, font, mono, unlock, dump } => {
             let cfg = DeviceConfig::load(&config)?;
